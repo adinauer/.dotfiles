@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+current="$(tmux show -gv mouse)"
+if [[ "$current" == "on" ]]; then
+  tmux set -g mouse off
+  tmux display-message "Mouse: off"
+else
+  tmux set -g mouse on
+  tmux display-message "Mouse: on"
+fi

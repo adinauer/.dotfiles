@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# tmux-popup-picker — fzf menu to launch tmux popups
+# Outputs the selected tmux command to /tmp/tmux-popup-choice
+set -euo pipefail
+
+PANE_PATH="$(tmux display-message -p '#{pane_current_path}' 2>/dev/null || pwd)"
+WINDOW_NAME="$(tmux display-message -p '#{window_name}' 2>/dev/null || true)"
+
+items=(
+  "CI Checks|display-popup -E -w 80% -h 80% -d '$PANE_PATH' '~/.local/bin/gh-checks-fzf'"
+  "Claude Sessions|display-popup -E -w 80% -h 60% '~/.local/bin/claude-sessions'"
+  "Todo Capture|display-popup -E -w 80% -h 60% '~/.local/bin/todo-capture $WINDOW_NAME'"
+  "Brag Capture|display-popup -E -w 80% -h 80% '~/.local/bin/brag-capture'"
+  "Hunk Diff|display-popup -E -w 80% -h 80% -d '$PANE_PATH' 'hunk diff'"
+  "Toggle Mouse|run-shell '~/.local/bin/tmux-toggle-mouse'"
+  "Open in GitHub Desktop|run-shell \"open -a 'GitHub Desktop' '$PANE_PATH'\""
+  "Shell|display-popup -E -w 80% -h 80% -d '$PANE_PATH'"
+)
+
+selected=$(printf '%s\n' "${items[@]}" | cut -d'|' -f1 | fzf --reverse --no-info \
+  --prompt="  " \
+  --pointer="▶" \
+  --header="Popups  │  enter: open  esc: cancel" \
+  --color="header:bold,pointer:yellow" \
+  || true)
+
+[[ -z "$selected" ]] && exit 0
+
+for item in "${items[@]}"; do
+  name="${item%%|*}"
+  cmd="${item#*|}"
+  if [[ "$name" == "$selected" ]]; then
+    echo "$cmd" > /tmp/tmux-popup-choice
+    exit 0
+  fi
+done

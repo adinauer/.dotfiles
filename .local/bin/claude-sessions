@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# claude-sessions — tmux popup listing all active Claude Code sessions
+# Usage: bind to a tmux key, e.g.:  bind u display-popup -E -w 80% -h 60% "~/.local/bin/claude-sessions"
+# Dependencies: claude-sessions-data, claude-sessions-preview, fzf, tmux
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Capture data to a temp file (null bytes can't live in bash variables)
+tmpfile=$(mktemp)
+trap 'rm -f "$tmpfile"' EXIT
+
+# Detect popup width — try stty (reads from stdin tty), then tput, then estimate from tmux client
+POPUP_COLS=0
+_w=$(stty size 2>/dev/null | awk '{print $2}'); [[ ${_w:-0} -gt $POPUP_COLS ]] && POPUP_COLS=$_w
+_w=$(tput cols 2>/dev/null); [[ ${_w:-0} -gt $POPUP_COLS ]] && POPUP_COLS=$_w
+[[ $POPUP_COLS -lt 80 ]] && POPUP_COLS=$(( $(tmux display-message -p '#{client_width}' 2>/dev/null || echo 160) * 3 / 4 ))
+
+CLAUDE_SESSIONS_CURRENT_PANE=$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)
+export CLAUDE_SESSIONS_CURRENT_PANE
+
+CLAUDE_SESSIONS_CURRENT_PANE="$CLAUDE_SESSIONS_CURRENT_PANE" \
+    COLUMNS="$POPUP_COLS" \
+    "$SCRIPT_DIR/claude-sessions-data" > "$tmpfile" 2>/dev/null || true
+
+if [[ ! -s "$tmpfile" ]]; then
+    echo "No active Claude sessions found."
+    read -rsn1 -p "Press any key..."
+    exit 0
+fi
+
+count=$(tr -cd '\0' < "$tmpfile" | wc -c)
+count=$(( count + 1 ))
+
+header="  Claude Sessions (${count} active)  |  Enter: switch  Ctrl-/: preview  Ctrl-p: fetch PRs  Esc: cancel"
+
+# Fields: sort_epoch|pane_id|uuid|display
+# {3} = uuid for preview, {4} = display text
+selected=$(fzf --ansi \
+    --read0 \
+    --reverse \
+    --no-sort \
+    --header="$header" \
+    --delimiter='|' \
+    --with-nth=4 \
+    --preview="$SCRIPT_DIR/claude-sessions-preview {3}" \
+    --preview-window='bottom,50%,hidden' \
+    --bind='ctrl-/:toggle-preview' \
+    --bind="ctrl-p:reload(FETCH_PR=1 COLUMNS=${POPUP_COLS} $SCRIPT_DIR/claude-sessions-data)" \
+    --prompt="  " \
+    --pointer="▶" \
+    --color="header:bold,pointer:yellow" \
+    < "$tmpfile" || true)
+
+[[ -z "$selected" ]] && exit 0
+
+pane_id=$(echo "$selected" | head -1 | cut -d'|' -f2)
+
+tmux switch-client -t "$pane_id" 2>/dev/null || true
+tmux select-pane -t "$pane_id" 2>/dev/null || true

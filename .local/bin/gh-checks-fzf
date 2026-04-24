@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+green=$'\033[32m'
+red=$'\033[31m'
+yellow=$'\033[33m'
+dim=$'\033[2m'
+reset=$'\033[0m'
+
+tmp_checks=$(mktemp)
+tmp_pr=$(mktemp)
+trap 'rm -f "$tmp_checks" "$tmp_pr"' EXIT
+
+gh pr checks --json name,bucket,link -t '{{range .}}{{if eq .bucket "pass"}}✓{{else if eq .bucket "fail"}}✗{{else if eq .bucket "pending"}}●{{else}}○{{end}} {{.name}}	{{.link}}
+{{end}}' > "$tmp_checks" &
+gh pr view --json reviewDecision,isDraft,mergeStateStatus > "$tmp_pr" &
+wait
+
+checks=$(<"$tmp_checks")
+
+total=$(echo "$checks" | grep -c . || true)
+pending=$(echo "$checks" | grep -c ● || true)
+completed=$((total - pending))
+failed=$(echo "$checks" | grep -c ✗ || true)
+
+pr_info=$(<"$tmp_pr")
+review=$(echo "$pr_info" | jq -r '.reviewDecision')
+is_draft=$(echo "$pr_info" | jq -r '.isDraft')
+merge_state=$(echo "$pr_info" | jq -r '.mergeStateStatus')
+
+# Draft status
+if [[ "$is_draft" == "true" ]]; then
+  draft_str="${dim}○ Draft${reset}"
+else
+  draft_str="${green}✓ Ready for review${reset}"
+fi
+
+# Review status
+case "$review" in
+  APPROVED)          review_str="${green}✓ Approved${reset}" ;;
+  CHANGES_REQUESTED) review_str="${red}✗ Changes requested${reset}" ;;
+  REVIEW_REQUIRED)   review_str="${yellow}● Review required${reset}" ;;
+  *)                 review_str="${dim}○ No review${reset}" ;;
+esac
+
+# Conflicts
+if [[ "$merge_state" == "DIRTY" ]]; then
+  conflict_str="${red}✗ Conflicts${reset}"
+else
+  conflict_str="${green}✓ No conflicts${reset}"
+fi
+
+if [[ $completed -eq $total ]]; then
+  completed_str="${green}✓ ${completed}/${total} completed${reset}"
+else
+  completed_str="${yellow}● ${completed}/${total} completed${reset}"
+fi
+
+if [[ $failed -gt 0 ]]; then
+  failed_str="${red}✗ ${failed} failed${reset}"
+else
+  failed_str="${green}✓ 0 failed${reset}"
+fi
+
+summary="${completed_str}  │  ${failed_str}  │  ${review_str}  │  ${conflict_str}  │  ${draft_str}"
+
+echo "$checks" | fzf --ansi --layout=reverse \
+  --delimiter='\t' --with-nth=1 \
+  --preview-window=hidden \
+  --color='fg+:cyan,bg+:236,pointer:cyan,marker:cyan,gutter:236,header:-1' \
+  --prompt='All> ' \
+  --header="${summary}
+─────────────────────────────────────────────────────────
+${dim}enter: open check  ctrl-o: open PR  ctrl-h: toggle passed  esc: close${reset}" \
+  --bind "enter:execute-silent(open {2})+abort" \
+  --bind "ctrl-o:execute-silent(gh pr view --web)+abort" \
+  --bind "ctrl-h:transform:[[ \$FZF_PROMPT == 'All> ' ]] && echo 'change-prompt(Failed> )+reload(echo \"$checks\" | grep -v ✓)' || echo 'change-prompt(All> )+reload(echo \"$checks\")'"

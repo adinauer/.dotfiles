@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+FEATURES_DIR="$HOME/dev/obsidian/Sentry/Features"
+GLOBAL_TODO="$HOME/dev/obsidian/Sentry/ToDo/todo.md"
+
+# Capture todo text via temp file in $EDITOR
+TMPFILE=$(mktemp /tmp/todo-capture.XXXXXX)
+trap 'rm -f "$TMPFILE"' EXIT
+
+# Start with empty file, editor opens blank
+: > "$TMPFILE"
+${EDITOR:-vim} "$TMPFILE"
+
+# Trim trailing whitespace per line, remove leading/trailing blank lines
+TODO_TEXT=$(cat "$TMPFILE" | sed -e 's/[[:space:]]*$//' | awk '
+    NF { found=1 }
+    found { lines[++n]=$0 }
+    END { last=n; while(last>0 && lines[last]=="") last--; for(i=1;i<=last;i++) print lines[i] }
+')
+
+if [[ -z "$TODO_TEXT" ]]; then
+    echo "Aborted: empty todo."
+    exit 0
+fi
+
+# Build fzf list: existing features + global + new
+FZF_OPTIONS=""
+FZF_OPTIONS+=">> Global ToDo"$'\n'
+FZF_OPTIONS+=">> New feature..."$'\n'
+# Add a quick-create option with the window name if it doesn't already exist as a feature
+WINDOW_NAME_RAW="${1:-}"
+WINDOW_NAME_CLEAN="${WINDOW_NAME_RAW#sq: }"
+# Strip suffix after pipe (e.g. "topic | note") and any trailing whitespace
+WINDOW_NAME_CLEAN="${WINDOW_NAME_CLEAN%%|*}"
+WINDOW_NAME_CLEAN="${WINDOW_NAME_CLEAN%"${WINDOW_NAME_CLEAN##*[![:space:]]}"}"
+# Strip subtopic after first /
+WINDOW_NAME_CLEAN="${WINDOW_NAME_CLEAN%%/*}"
+if [[ -n "$WINDOW_NAME_CLEAN" && ! -d "$FEATURES_DIR/$WINDOW_NAME_CLEAN" ]]; then
+    FZF_OPTIONS+=">> Create '$WINDOW_NAME_CLEAN'"$'\n'
+fi
+for dir in "$FEATURES_DIR"/*/; do
+    [[ -d "$dir" ]] || continue
+    name=$(basename "$dir")
+    FZF_OPTIONS+="$name"$'\n'
+done
+FZF_OPTIONS=${FZF_OPTIONS%$'\n'}
+
+# Try to match tmux window name to a feature for preselection
+if [[ -n "$WINDOW_NAME_CLEAN" && -d "$FEATURES_DIR/$WINDOW_NAME_CLEAN" ]]; then
+    # Move matching entry to the top so fzf cursor lands on it
+    FZF_OPTIONS=$(printf '%s\n' "$FZF_OPTIONS" | grep -v -x -F "$WINDOW_NAME_CLEAN")
+    FZF_OPTIONS="$WINDOW_NAME_CLEAN"$'\n'"$FZF_OPTIONS"
+fi
+
+while true; do
+    SELECTED=$(echo "$FZF_OPTIONS" | fzf \
+        --prompt="Where to save? " \
+        --header="Select a feature or choose an option" \
+        --no-sort \
+        --height=20) || true
+
+    if [[ -z "$SELECTED" ]]; then
+        echo "Aborted."
+        exit 0
+    fi
+
+    if [[ "$SELECTED" == ">> Global ToDo" ]]; then
+        DEST="$GLOBAL_TODO"
+        break
+    elif [[ "$SELECTED" == ">> Create '$WINDOW_NAME_CLEAN'" ]]; then
+        mkdir -p "$FEATURES_DIR/$WINDOW_NAME_CLEAN"
+        DEST="$FEATURES_DIR/$WINDOW_NAME_CLEAN/todo.md"
+        break
+    elif [[ "$SELECTED" == ">> New feature..." ]]; then
+        NEW_NAME=$(echo "" | fzf \
+            --prompt="New feature name: " \
+            --header="Type a name and press Enter (Esc to go back)" \
+            --print-query \
+            --no-sort \
+            --height=5 | head -1) || true
+        if [[ -z "$NEW_NAME" ]]; then
+            continue
+        fi
+        mkdir -p "$FEATURES_DIR/$NEW_NAME"
+        DEST="$FEATURES_DIR/$NEW_NAME/todo.md"
+        break
+    else
+        DEST="$FEATURES_DIR/$SELECTED/todo.md"
+        break
+    fi
+done
+
+# Ensure parent dir and file exist
+mkdir -p "$(dirname "$DEST")"
+touch "$DEST"
+
+# Append the todo with a timestamp and separator
+{
+    echo ""
+    echo "---"
+    echo "- [ ] $(date '+%Y-%m-%d %H:%M') —"
+    echo ""
+    echo "$TODO_TEXT"
+} >> "$DEST"
+
+echo ""
+echo "Saved to: $DEST"

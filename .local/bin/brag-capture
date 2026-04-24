@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BRAG_FILE="$HOME/dev/obsidian/Sentry/Career/Brag/Brag Document.md"
+
+TMPFILE=$(mktemp /tmp/brag-capture.XXXXXX)
+trap 'rm -f "$TMPFILE"' EXIT
+
+: > "$TMPFILE"
+${EDITOR:-vim} "$TMPFILE"
+
+BRAG_TEXT=$(cat "$TMPFILE" | sed -e 's/[[:space:]]*$//' | awk '
+    NF { found=1 }
+    found { lines[++n]=$0 }
+    END { last=n; while(last>0 && lines[last]=="") last--; for(i=1;i<=last;i++) print lines[i] }
+')
+
+if [[ -z "$BRAG_TEXT" ]]; then
+    echo "Aborted: empty entry."
+    exit 0
+fi
+
+mkdir -p "$(dirname "$BRAG_FILE")"
+touch "$BRAG_FILE"
+
+{
+    echo ""
+    echo "---"
+    echo ""
+    echo "## $(date '+%Y-%m-%d')"
+    echo ""
+    echo "$BRAG_TEXT"
+} >> "$BRAG_FILE"
+
+echo ""
+echo "Saved to: $BRAG_FILE"

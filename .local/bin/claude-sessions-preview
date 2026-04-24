@@ -1,0 +1,152 @@
+#!/usr/bin/env perl
+# claude-sessions-preview — show recent conversation for a Claude Code session
+# Usage: claude-sessions-preview <uuid>
+# Reads the JSONL file and displays the last ~20 user/assistant exchanges
+use strict;
+use warnings;
+use JSON::PP;
+use File::Basename;
+
+my $uuid = shift or exit 0;
+$uuid =~ /^[0-9a-f-]+$/ or exit 0;  # sanity check
+
+my $home = $ENV{HOME};
+my $projects_dir = "$home/.claude/projects";
+my $json = JSON::PP->new->utf8->allow_nonref;
+
+# Find the JSONL file
+my ($jsonl_file) = glob("$projects_dir/*/$uuid.jsonl");
+exit 0 unless $jsonl_file && -f $jsonl_file;
+
+# Colors
+my $BOLD  = "\033[1m";
+my $DIM   = "\033[2m";
+my $CYAN  = "\033[1;36m";
+my $GREEN = "\033[1;32m";
+my $RESET = "\033[0m";
+
+# Read last ~64KB for recent messages
+my @lines;
+open(my $fh, '<', $jsonl_file) or exit 0;
+my $size = -s $jsonl_file;
+if ($size > 65536) {
+    seek($fh, -65536, 2);
+    <$fh>;  # discard partial line
+}
+while (<$fh>) {
+    chomp;
+    push @lines, $_;
+}
+close($fh);
+
+# Extract user/assistant messages (last ~20 exchanges)
+my @messages;
+for my $raw (@lines) {
+    my $data = eval { $json->decode($raw) };
+    next unless $data;
+
+    my $type = $data->{type} // '';
+    next unless $type eq 'user' || $type eq 'assistant';
+
+    my $text = _extract_text($data, $type);
+    next unless defined $text && $text =~ /\S/;
+
+    push @messages, { type => $type, text => $text };
+}
+
+# Keep last 20
+splice(@messages, 0, @messages - 20) if @messages > 20;
+
+# Display
+for my $msg (@messages) {
+    my $label;
+    if ($msg->{type} eq 'user') {
+        $label = "${CYAN}You${RESET}";
+    } else {
+        $label = "${GREEN}Claude${RESET}";
+    }
+
+    # Truncate long messages to ~4 lines
+    my $text = $msg->{text};
+    my @text_lines = split /\n/, $text;
+
+    # Remove blank leading lines
+    shift @text_lines while @text_lines && $text_lines[0] =~ /^\s*$/;
+
+    if (@text_lines > 4) {
+        @text_lines = (@text_lines[0..3], "${DIM}...${RESET}");
+    }
+
+    # Truncate individual lines
+    for my $l (@text_lines) {
+        $l = substr($l, 0, 120) . '...' if length($l) > 120;
+    }
+
+    print "$label\n";
+    for my $l (@text_lines) {
+        print "  ${DIM}$l${RESET}\n";
+    }
+    print "\n";
+}
+
+exit 0 unless @messages == 0;
+print "${DIM}(no messages found)${RESET}\n";
+
+sub _extract_text {
+    my ($data, $type) = @_;
+
+    if ($type eq 'user') {
+        my $msg = $data->{message};
+        return undef unless $msg;
+
+        if (!ref $msg) {
+            return $msg;
+        } elsif (ref $msg eq 'HASH') {
+            my $content = $msg->{content};
+            if (!ref $content) {
+                return $content;
+            } elsif (ref $content eq 'ARRAY') {
+                # Skip skill invocations (large content arrays)
+                return undef if @$content > 5;
+                for my $block (@$content) {
+                    if (ref $block eq 'HASH' && ($block->{type} // '') eq 'text') {
+                        my $t = $block->{text} // '';
+                        # Skip system/xml content
+                        next if $t =~ /^</;
+                        next if $t =~ /^Base directory/;
+                        return $t if $t =~ /\S/;
+                    }
+                }
+            }
+        }
+        return undef;
+    }
+
+    if ($type eq 'assistant') {
+        my $msg = $data->{message};
+        return undef unless $msg;
+
+        # Assistant message can be a string or {content: [...]}
+        if (!ref $msg) {
+            return $msg;
+        } elsif (ref $msg eq 'HASH') {
+            my $content = $msg->{content};
+            if (!ref $content) {
+                return $content;
+            } elsif (ref $content eq 'ARRAY') {
+                # Collect text blocks, skip tool_use
+                my @texts;
+                for my $block (@$content) {
+                    if (ref $block eq 'HASH' && ($block->{type} // '') eq 'text') {
+                        my $t = $block->{text} // '';
+                        push @texts, $t if $t =~ /\S/;
+                    }
+                }
+                return join("\n", @texts) if @texts;
+            }
+        }
+        return undef;
+    }
+
+    return undef;
+}

@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# tmux session/window switcher with fzf grouping
+# Shows windows grouped by session, with fuzzy search
+
+set -euo pipefail
+
+SELF="$(realpath "$0")"
+
+# --- Subcommands called by fzf bindings ---
+
+# Toggle collapsed state
+_collapsed_flag=/tmp/tmux-fzf-collapsed
+if [ "${1:-}" = "--toggle-collapsed" ]; then
+  [ -f "$_collapsed_flag" ] && rm "$_collapsed_flag" || touch "$_collapsed_flag"
+  exit 0
+fi
+
+# Force starting mode (used by tmux key bindings)
+if [ "${1:-}" = "--sessions-only" ]; then
+  touch "$_collapsed_flag"
+  shift
+fi
+if [ "${1:-}" = "--all-windows" ]; then
+  rm -f "$_collapsed_flag"
+  shift
+fi
+
+# Output the session/window list
+if [ "${1:-}" = "--list" ]; then
+  collapsed=false
+  [ -f "$_collapsed_flag" ] && collapsed=true
+  current_window=$(tmux display-message -p '#{window_id}')
+  # Use TAB as field separator — window/session names can legitimately contain '|'
+  SEP=$'\t'
+  tmux list-sessions -F "#{session_id}${SEP}#{session_name}" | sort | while IFS="$SEP" read -r sid sname; do
+    num="${sid#\$}"
+    if [ "$sname" != "$num" ] && [ -n "$sname" ]; then
+      label="${num}: ${sname}"
+    else
+      label="${num}"
+    fi
+
+    if [ "$collapsed" = true ]; then
+      # Show only the active window per session, on one line
+      tmux list-windows -t "$sname" -F "#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{window_id}${SEP}#{?window_active,*,}" | while IFS="$SEP" read -r idx name path wid active; do
+        [ "$active" = "*" ] || continue
+        path=$(echo "$path" | sed "s|^$HOME|~|")
+        if [ ${#path} -gt 40 ]; then
+          path="…${path: -39}"
+        fi
+        marker="  "
+        if [ "$wid" = "$current_window" ]; then
+          marker="▸ "
+        fi
+        printf "w:%s:%s\t%s\x1b[1;34m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
+          "$sname" "$idx" "$marker" "$label" "$name" "$path"
+      done
+    else
+      printf "s:%s\t\x1b[1;34m━━ %s ━━\x1b[0m\n" "$sname" "$label"
+
+      tmux list-windows -t "$sname" -F "#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{window_id}${SEP}#{?window_active,*,}" | while IFS="$SEP" read -r idx name path wid active; do
+        path=$(echo "$path" | sed "s|^$HOME|~|")
+        if [ ${#path} -gt 40 ]; then
+          path="…${path: -39}"
+        fi
+
+        marker="  "
+        if [ "$wid" = "$current_window" ]; then
+          marker="▸ "
+        fi
+
+        printf "w:%s:%s\t%s\x1b[33m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
+          "$sname" "$idx" "$marker" "$idx" "$name" "$path"
+      done
+    fi
+  done
+  exit 0
+fi
+
+# Move a window to another session via fzf
+if [ "${1:-}" = "--move" ]; then
+  tag="$2"
+  case "$tag" in
+    w:*)
+      rest="${tag#w:}"
+      sname="${rest%%:*}"
+      idx="${rest##*:}"
+      wname=$(tmux display-message -t "$sname:$idx" -p '#{window_name}')
+      target=$(tmux list-sessions -F '#{session_name}' | grep -v "^$sname$" \
+        | fzf --layout=reverse --header="Move [$wname] to session:" --no-info)
+      if [ -n "$target" ]; then
+        tmux move-window -s "$sname:$idx" -t "$target:"
+        tmux switch-client -t "$target:$wname"
+      fi
+      ;;
+    *)
+      echo "Select a window to move (not a session header). Press enter."
+      read -r
+      ;;
+  esac
+  exit 0
+fi
+
+# Archive a window — move to "archive" session (create if needed)
+if [ "${1:-}" = "--archive" ]; then
+  tag="$2"
+  case "$tag" in
+    w:*)
+      rest="${tag#w:}"
+      sname="${rest%%:*}"
+      idx="${rest##*:}"
+      tmux has-session -t archive 2>/dev/null || tmux new-session -d -s archive
+      tmux move-window -s "$sname:$idx" -t archive:
+      ;;
+    *)
+      echo "Select a window to archive (not a session header). Press enter."
+      read -r
+      ;;
+  esac
+  exit 0
+fi
+
+# Break a window out into a new session
+if [ "${1:-}" = "--breakout" ]; then
+  tag="$2"
+  case "$tag" in
+    w:*)
+      rest="${tag#w:}"
+      sname="${rest%%:*}"
+      idx="${rest##*:}"
+      wname=$(tmux display-message -t "$sname:$idx" -p '#{window_name}')
+      printf 'New session name for [%s]: ' "$wname"
+      read -r newname
+      if [ -n "$newname" ]; then
+        tmux new-session -d -s "$newname"
+        tmux move-window -s "$sname:$idx" -t "$newname:"
+        # kill the empty window that new-session auto-created
+        first_win=$(tmux list-windows -t "$newname" -F '#{window_index}' | head -1)
+        tmux kill-window -t "$newname:$first_win"
+        tmux switch-client -t "$newname"
+      fi
+      ;;
+    *)
+      echo "Select a window to break out (not a session header). Press enter."
+      read -r
+      ;;
+  esac
+  exit 0
+fi
+
+# Rename a session or window
+if [ "${1:-}" = "--rename" ]; then
+  tag="$2"
+  case "$tag" in
+    s:*)
+      sname="${tag#s:}"
+      printf 'Rename session [%s]: ' "$sname"
+      read -r newname
+      [ -n "$newname" ] && tmux rename-session -t "$sname" "$newname"
+      ;;
+    w:*)
+      rest="${tag#w:}"
+      sname="${rest%%:*}"
+      idx="${rest##*:}"
+      curname=$(tmux display-message -t "$sname:$idx" -p '#{window_name}')
+      printf 'Rename window [%s]: ' "$curname"
+      read -r newname
+      [ -n "$newname" ] && tmux rename-window -t "$sname:$idx" "$newname"
+      ;;
+  esac
+  exit 0
+fi
+
+# --- Main: run fzf ---
+current_session=$(tmux display-message -p '#{session_name}')
+# Find the line number of the current window (marked with ▸) for preselection
+_list=$($SELF --list)
+_pos=$(echo "$_list" | grep -n '▸' | head -1 | cut -d: -f1)
+_pos=${_pos:-1}
+
+echo "$_list" | fzf \
+    --ansi \
+    --no-sort \
+    --reverse \
+    --with-nth=2.. \
+    --delimiter='\t' \
+    --sync \
+    --bind="start:pos($_pos)" \
+    --header="enter: switch | ctrl-w: toggle sessions/all | ctrl-r: rename | ctrl-t: move | ctrl-b: breakout | ctrl-a: archive" \
+    --header-first \
+    --bind='enter:accept' \
+    --bind="ctrl-r:execute($SELF --rename {1})+reload($SELF --list)" \
+    --bind="ctrl-t:execute($SELF --move {1})+reload($SELF --list)" \
+    --bind="ctrl-a:execute($SELF --archive {1})+reload($SELF --list)" \
+    --bind="ctrl-b:execute($SELF --breakout {1})+reload($SELF --list)" \
+    --bind="ctrl-w:execute-silent($SELF --toggle-collapsed)+reload($SELF --list)" \
+    --preview='
+      tag={1}
+      case "$tag" in
+        w:*) rest="${tag#w:}"; sname="${rest%%:*}"; idx="${rest##*:}"; tmux capture-pane -ep -t "$sname:$idx" ;;
+        *) echo "(session)" ;;
+      esac
+    ' \
+    --preview-window='right:50%:wrap' \
+    --color='header:blue,pointer:yellow' \
+    | { IFS=$'\t' read -r tag _rest || exit 0
+        case "$tag" in
+          w:*)
+            rest="${tag#w:}"
+            sname="${rest%%:*}"
+            idx="${rest##*:}"
+            tmux switch-client -t "$sname:$idx"
+            ;;
+          s:*)
+            sname="${tag#s:}"
+            tmux switch-client -t "$sname"
+            ;;
+        esac
+      }

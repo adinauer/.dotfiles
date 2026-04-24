@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Interactive side quest creator using fzf
+# Source this (or use the sq alias) so that cd works in the calling shell.
+
+# Verify git repo
+_sq_root=$(git rev-parse --show-toplevel 2>/dev/null)
+if [[ -z "$_sq_root" ]]; then
+  echo "Error: not in a git repository"
+  return 1 2>/dev/null || exit 1
+fi
+
+_sq_repo=$(basename "$_sq_root")
+_sq_remote=$(git remote get-url origin)
+_sq_default=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')
+_sq_default=${_sq_default:-main}
+_sq_current=$(git branch --show-current)
+
+# Step 1: Choose base
+_sq_choice=$(printf "%s\n" \
+  "${_sq_default} (default branch)" \
+  "${_sq_current} (current branch)" \
+  "PR (enter number or URL)" \
+  "Branch (enter name)" \
+  | fzf --layout=reverse --height=10 --header="Base ref:" --no-info)
+
+if [[ -z "$_sq_choice" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+case "$_sq_choice" in
+  *"(default branch)"*)
+    _sq_ref="$_sq_default"
+    ;;
+  *"(current branch)"*)
+    _sq_ref="$_sq_current"
+    ;;
+  "PR"*)
+    printf "PR number or URL: "
+    read -r _sq_pr_input
+    _sq_pr_num=$(echo "$_sq_pr_input" | grep -oE '[0-9]+$')
+    if [[ -z "$_sq_pr_num" ]]; then
+      echo "Error: could not parse PR number"
+      return 1 2>/dev/null || exit 1
+    fi
+    echo "Resolving PR #${_sq_pr_num}..."
+    _sq_ref=$(gh pr view "$_sq_pr_num" --json headRefName -q '.headRefName')
+    if [[ -z "$_sq_ref" ]]; then
+      echo "Error: could not resolve PR #${_sq_pr_num}"
+      return 1 2>/dev/null || exit 1
+    fi
+    echo "→ ${_sq_ref}"
+    ;;
+  "Branch"*)
+    _sq_ref=$(git branch -r --format='%(refname:short)' | sed 's|origin/||' \
+      | fzf --layout=reverse --height=20 --header="Select branch:" --no-info)
+    if [[ -z "$_sq_ref" ]]; then
+      return 0 2>/dev/null || exit 0
+    fi
+    ;;
+esac
+
+# Step 2: Topic
+echo ""
+_sq_features_dir="$HOME/dev/obsidian/Sentry/Features"
+_sq_topic_options=$(ls -1 "$_sq_features_dir" 2>/dev/null | sort)
+_sq_new_label="⊕ New topic..."
+
+_sq_topic_choice=$(printf "%s\n%s" "$_sq_new_label" "$_sq_topic_options" \
+  | fzf --layout=reverse --height=20 --header="Topic:" --no-info)
+
+if [[ -z "$_sq_topic_choice" ]]; then
+  echo "Error: topic is required"
+  return 1 2>/dev/null || exit 1
+elif [[ "$_sq_topic_choice" == "$_sq_new_label" ]]; then
+  printf "New topic slug: "
+  read -r _sq_topic
+  if [[ -z "$_sq_topic" ]]; then
+    echo "Error: topic is required"
+    return 1 2>/dev/null || exit 1
+  fi
+else
+  _sq_topic="$_sq_topic_choice"
+fi
+
+# Optional subtopic
+printf "Subtopic (optional, enter to skip): "
+read -r _sq_subtopic
+if [[ -n "$_sq_subtopic" ]]; then
+  _sq_window_name="${_sq_topic}/${_sq_subtopic}"
+else
+  _sq_window_name="$_sq_topic"
+fi
+
+_sq_dest="$HOME/repos/side-quests/${_sq_repo}/${_sq_topic}"
+
+if [[ -d "$_sq_dest" ]]; then
+  echo ""
+  echo "Already exists: $_sq_dest"
+  echo "Switching to it."
+  cd "$_sq_dest"
+  if [[ -n "$TMUX" ]]; then
+    tmux rename-window "sq: ${_sq_window_name}"
+  fi
+  return 0 2>/dev/null || exit 0
+fi
+
+# Step 3: Clone locally and checkout
+echo ""
+echo "Cloning ${_sq_repo} → ${_sq_dest}..."
+mkdir -p "$(dirname "$_sq_dest")"
+git clone --local --no-checkout "$_sq_root" "$_sq_dest"
+
+cd "$_sq_dest"
+
+# Point origin at the real remote
+git remote set-url origin "$_sq_remote"
+git fetch origin "$_sq_ref"
+git checkout "$_sq_ref"
+
+# Rename tmux window
+if [[ -n "$TMUX" ]]; then
+  tmux rename-window "sq: ${_sq_window_name}"
+fi
+
+echo ""
+echo "Side quest ready!"
+echo "  Path:   $_sq_dest"
+echo "  Branch: $(git branch --show-current)"
+echo "  Base:   $_sq_ref"
+echo ""
+echo "To clean up when done:"
+echo "  rm -rf $_sq_dest"

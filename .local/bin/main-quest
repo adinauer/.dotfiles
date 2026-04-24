@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Interactive branch switcher using fzf
+# Source this (or use the q alias) so tmux rename works in the calling shell.
+
+# Verify git repo
+_q_root=$(git rev-parse --show-toplevel 2>/dev/null)
+if [[ -z "$_q_root" ]]; then
+  echo "Error: not in a git repository"
+  return 1 2>/dev/null || exit 1
+fi
+
+_q_default=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')
+_q_default=${_q_default:-main}
+_q_current=$(git branch --show-current)
+
+# --- Dirty state checks ---
+
+# Check uncommitted changes
+if [[ -n "$(git status --porcelain)" ]]; then
+  _q_dirty_choice=$(printf "%s\n" \
+    "Stash changes" \
+    "Abort" \
+    | fzf --layout=reverse --height=6 --header="Uncommitted changes detected:" --no-info)
+
+  if [[ -z "$_q_dirty_choice" || "$_q_dirty_choice" == "Abort" ]]; then
+    echo "Aborted."
+    return 0 2>/dev/null || exit 0
+  fi
+
+  # Will stash after we know the target ref
+  _q_should_stash=1
+fi
+
+# Check unpushed commits
+if git rev-parse @{u} >/dev/null 2>&1; then
+  _q_unpushed=$(git log @{u}..HEAD --oneline 2>/dev/null)
+  if [[ -n "$_q_unpushed" ]]; then
+    _q_unpushed_choice=$(printf "%s\n" \
+      "Continue anyway" \
+      "Abort" \
+      | fzf --layout=reverse --height=6 --header="Unpushed commits on ${_q_current}:" --no-info)
+
+    if [[ -z "$_q_unpushed_choice" || "$_q_unpushed_choice" == "Abort" ]]; then
+      echo "Aborted."
+      return 0 2>/dev/null || exit 0
+    fi
+  fi
+fi
+
+# --- Choose target ---
+
+_q_choice=$(printf "%s\n" \
+  "${_q_default} (default branch)" \
+  "${_q_current} (current branch)" \
+  "PR (enter number or URL)" \
+  "Branch (searchable list)" \
+  | fzf --layout=reverse --height=10 --header="Switch to:" --no-info)
+
+if [[ -z "$_q_choice" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+case "$_q_choice" in
+  *"(default branch)"*)
+    _q_ref="$_q_default"
+    ;;
+  *"(current branch)"*)
+    _q_ref="$_q_current"
+    ;;
+  "PR"*)
+    printf "PR number or URL: "
+    read -r _q_pr_input
+    _q_pr_num=$(echo "$_q_pr_input" | grep -oE '[0-9]+$')
+    if [[ -z "$_q_pr_num" ]]; then
+      echo "Error: could not parse PR number"
+      return 1 2>/dev/null || exit 1
+    fi
+    echo "Resolving PR #${_q_pr_num}..."
+    _q_ref=$(gh pr view "$_q_pr_num" --json headRefName -q '.headRefName')
+    if [[ -z "$_q_ref" ]]; then
+      echo "Error: could not resolve PR #${_q_pr_num}"
+      return 1 2>/dev/null || exit 1
+    fi
+    echo "→ ${_q_ref}"
+    ;;
+  "Branch"*)
+    _q_ref=$(git branch -r --format='%(refname:short)' | sed 's|origin/||' \
+      | fzf --layout=reverse --height=20 --header="Select branch:" --no-info)
+    if [[ -z "$_q_ref" ]]; then
+      return 0 2>/dev/null || exit 0
+    fi
+    ;;
+esac
+
+# --- Stash if needed ---
+
+if [[ "$_q_should_stash" == "1" ]]; then
+  echo "Stashing changes..."
+  git stash push -m "main-quest: auto-stash before switching to ${_q_ref}"
+fi
+
+# --- Switch branch ---
+
+echo "Switching to ${_q_ref}..."
+git checkout "$_q_ref"
+
+# --- Set topic ---
+
+_q_features_dir="$HOME/dev/obsidian/Sentry/Features"
+_q_topic_options=$(ls -1 "$_q_features_dir" 2>/dev/null | sort)
+_q_new_label="⊕ New topic..."
+
+_q_topic_choice=$(printf "%s\n%s" "$_q_new_label" "$_q_topic_options" \
+  | fzf --layout=reverse --height=20 --header="Topic:" --no-info)
+
+if [[ -z "$_q_topic_choice" ]]; then
+  _q_topic=""
+elif [[ "$_q_topic_choice" == "$_q_new_label" ]]; then
+  printf "New topic slug: "
+  read -r _q_topic
+else
+  _q_topic="$_q_topic_choice"
+fi
+
+# Optional subtopic
+if [[ -n "$_q_topic" ]]; then
+  printf "Subtopic (optional, enter to skip): "
+  read -r _q_subtopic
+  if [[ -n "$_q_subtopic" ]]; then
+    _q_topic="${_q_topic}/${_q_subtopic}"
+  fi
+fi
+
+# --- Tmux: rename window or create new session ---
+
+if [[ -n "$TMUX" && -n "$_q_topic" ]]; then
+  _q_tmux_choice=$(printf "%s\n" \
+    "Rename current window" \
+    "Move to session" \
+    | fzf --layout=reverse --height=6 --header="Tmux:" --no-info)
+
+  case "$_q_tmux_choice" in
+    "Move to session")
+      # Session name = part before first /, or full topic if no /
+      _q_session_name="${_q_topic%%/*}"
+      _q_window_name="$_q_topic"
+
+      # Create session if it doesn't exist
+      _q_new_session=0
+      if ! tmux has-session -t "$_q_session_name" 2>/dev/null; then
+        tmux new-session -d -s "$_q_session_name"
+        _q_new_session=1
+      fi
+
+      # Rename current window, then move it
+      tmux rename-window "$_q_window_name"
+      tmux move-window -t "$_q_session_name:"
+
+      # Kill the placeholder window from new-session
+      if [[ "$_q_new_session" == "1" ]]; then
+        tmux kill-window -t "$_q_session_name:1" 2>/dev/null || true
+      fi
+
+      # Switch to the target session
+      tmux switch-client -t "$_q_session_name"
+      ;;
+    *)
+      tmux rename-window "${_q_topic}"
+      ;;
+  esac
+fi
+
+echo ""
+echo "On branch: $(git branch --show-current)"
+if [[ -n "$_q_topic" ]]; then
+  echo "Topic: ${_q_topic}"
+fi

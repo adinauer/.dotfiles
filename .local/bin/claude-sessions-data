@@ -1,0 +1,594 @@
+#!/usr/bin/env bash
+# claude-sessions-data — outputs null-separated fzf-ready lines for all active Claude Code sessions
+# Each entry: sort_epoch|pane_id|uuid|<formatted display line1>\n<line2>
+# Entries are separated by null bytes, sorted by recency (newest first)
+# Dependencies: bash, tmux, perl (macOS built-in)
+set -euo pipefail
+
+# ── Colors ───────────────────────────────────────────────────────────────────
+YELLOW=$'\033[1;33m'
+CYAN=$'\033[1;36m'
+DIM=$'\033[2m'
+BOLD=$'\033[1m'
+RESET=$'\033[0m'
+
+# ── Step 1: Find tmux panes running claude ───────────────────────────────────
+declare -A pane_shell_pid   # pane_id → shell PID (tmux pane_pid)
+declare -A pane_winidx      # pane_id → session:window
+declare -A pane_winname     # pane_id → window name
+declare -A pane_cwd         # pane_id → working directory
+
+while IFS=$'\t' read -r pane_id pane_pid cmd sess_name winidx winname pane_path; do
+    if [[ "$cmd" == "claude" ]]; then
+        pane_shell_pid["$pane_id"]="$pane_pid"
+        pane_winidx["$pane_id"]="${sess_name:-?}:${winidx:-?}"
+        pane_winname["$pane_id"]="${winname:-}"
+        pane_cwd["$pane_id"]="$pane_path"
+    fi
+done < <(tmux list-panes -a -F '#{pane_id}	#{pane_pid}	#{pane_current_command}	#{session_name}	#{window_index}	#{window_name}	#{pane_current_path}')
+
+if [[ ${#pane_shell_pid[@]} -eq 0 ]]; then
+    exit 0
+fi
+
+# ── Step 2: Map shell PIDs → child claude PIDs via awk ───────────────────────
+shell_pid_map=""
+for pane_id in "${!pane_shell_pid[@]}"; do
+    shell_pid_map+="${pane_shell_pid[$pane_id]}=${pane_id};"
+done
+
+# Single-pass: find claude processes whose ppid matches a shell PID
+ps_data=$(ps -eo pid=,ppid=,lstart=,comm= 2>/dev/null | awk -v map="$shell_pid_map" '
+    BEGIN {
+        n = split(map, pairs, ";")
+        for (i = 1; i <= n; i++) {
+            split(pairs[i], kv, "=")
+            if (kv[1] != "") pane_for[kv[1]] = kv[2]
+        }
+        OFS = "\t"
+    }
+    $NF == "claude" && ($2 in pane_for) {
+        print pane_for[$2], $1, $3" "$4" "$5" "$6" "$7
+    }
+')
+
+[[ -z "$ps_data" ]] && exit 0
+
+# ── Steps 3-4: Single Perl invocation for all heavy processing ───────────────
+# Input:  pane_id<TAB>pid<TAB>lstart<TAB>winidx<TAB>winname<TAB>cwd
+# Output: sort_epoch<TAB>pane_id<TAB>uuid<TAB>winidx<TAB>winname<TAB>status<TAB>project<TAB>branch<TAB>time_ago<TAB>topic
+
+perl_input=""
+while IFS=$'\t' read -r pane_id pid lstart; do
+    [[ -z "$pid" ]] && continue
+    winidx="${pane_winidx[$pane_id]:-?}"
+    winname="${pane_winname[$pane_id]:-}"
+    cwd="${pane_cwd[$pane_id]:-}"
+    perl_input+="${pane_id}	${pid}	${lstart}	${winidx}	${winname}	${cwd}"$'\n'
+done <<< "$ps_data"
+
+[[ -z "$perl_input" ]] && exit 0
+
+session_data=$(printf '%s' "$perl_input" | perl /dev/fd/3 3<< 'PERL'
+use strict;
+use warnings;
+use Time::Local qw(timelocal timegm);
+use JSON::PP;
+binmode(STDOUT, ':utf8');
+use File::Basename;
+
+my $now = time();
+my $home = $ENV{HOME};
+my $debug_dir = "$home/.claude/debug";
+my $projects_dir = "$home/.claude/projects";
+my $json = JSON::PP->new->utf8->allow_nonref;
+
+my %mon = (Jan=>0,Feb=>1,Mar=>2,Apr=>3,May=>4,Jun=>5,Jul=>6,Aug=>7,Sep=>8,Oct=>9,Nov=>10,Dec=>11);
+
+# ── Read input sessions ──────────────────────────────────────────────────────
+my @sessions;
+my %pid_epoch;
+
+while (<STDIN>) {
+    chomp;
+    my ($pane_id, $pid, $lstart, $winidx, $winname, $cwd) = split /\t/, $_, 6;
+    next unless $pid;
+
+    my $epoch = 0;
+    if ($lstart =~ /\w+\s+(\w+)\s+(\d+)\s+(\d+):(\d+):(\d+)\s+(\d+)/) {
+        my $m = $mon{$1} // 0;
+        eval { $epoch = timelocal($5, $4, $3, $2, $m, $6 - 1900) };
+    }
+
+    $pid_epoch{$pid} = $epoch;
+    push @sessions, {
+        pane_id => $pane_id, pid => $pid, epoch => $epoch,
+        winidx => $winidx // '?', winname => $winname // '', cwd => $cwd // '',
+    };
+}
+
+my $target = scalar @sessions;
+exit 0 unless $target;
+
+# ── Step 3: Scan top-N debug logs, match UUIDs to PIDs ───────────────────────
+opendir(my $dh, $debug_dir) or die "Cannot open $debug_dir: $!";
+my @debug_files = map { "$debug_dir/$_" }
+                  grep { /\.txt$/ }
+                  readdir($dh);
+closedir($dh);
+
+@debug_files = sort { (stat($b))[9] <=> (stat($a))[9] } @debug_files;
+# Keep a generous window: 4x sessions or at least 20
+my $scan_limit = $target * 4;
+$scan_limit = 20 if $scan_limit < 20;
+splice(@debug_files, $scan_limit) if @debug_files > $scan_limit;
+
+my @top_uuids;
+my %uuid_epoch;
+
+for my $f (@debug_files) {
+    my $uuid = basename($f, '.txt');
+    open(my $fh, '<', $f) or next;
+    my $first_line = <$fh>;
+    close($fh);
+
+    next unless $first_line && $first_line =~ /(20\d{2})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/;
+    my $debug_epoch = eval { timegm($6, $5, $4, $3, $2 - 1, $1 - 1900) } || 0;
+    next unless $debug_epoch;
+
+    $uuid_epoch{$uuid} = $debug_epoch;
+    push @top_uuids, $uuid;
+}
+
+# Pass 1: Direct lstart match (±2s)
+my %pid_uuid;
+my $matched = 0;
+
+for my $uuid (@top_uuids) {
+    for my $s (@sessions) {
+        next if exists $pid_uuid{$s->{pid}};
+        my $diff = abs($s->{epoch} - $uuid_epoch{$uuid});
+        if ($diff <= 5) {
+            $pid_uuid{$s->{pid}} = $uuid;
+            $matched++;
+            last;
+        }
+    }
+}
+
+# Pass 2: Fallback via project dir + "debug started after PID's lstart"
+if ($matched < $target) {
+    my %assigned = map { $_ => 1 } values %pid_uuid;
+    my %uuid_project;
+
+    for my $uuid (@top_uuids) {
+        next if $assigned{$uuid};
+        for my $f (glob("$projects_dir/*/$uuid.jsonl")) {
+            if (-f $f) {
+                my $cwd = _last_line_field($f, 'cwd');
+                $uuid_project{$uuid} = $cwd if $cwd;
+                last;
+            }
+        }
+    }
+
+    for my $s (@sessions) {
+        next if exists $pid_uuid{$s->{pid}};
+        my $my_cwd = $s->{cwd};
+        next unless $my_cwd;
+
+        %assigned = map { $_ => 1 } values %pid_uuid;
+        for my $uuid (@top_uuids) {
+            next if $assigned{$uuid};
+            next unless ($uuid_project{$uuid} // '') eq $my_cwd;
+            $pid_uuid{$s->{pid}} = $uuid;
+            $matched++;
+            last;
+        }
+    }
+}
+
+
+# ── Step 3b: Detect stub JSONLs (resumed sessions) and find real ones ─────────
+# When `claude --resume` creates a new session, the new JSONL only gets
+# file-history-snapshot entries.  The actual conversation lives in the
+# original session's JSONL.  Detect stubs and swap to the real file.
+{
+    my %used_jsonl;          # jsonl_file => 1  (already claimed by a session)
+    my %stub_sessions;       # pid => 1
+
+    # First pass: identify stubs vs real
+    for my $s (@sessions) {
+        my $uuid = $pid_uuid{$s->{pid}} // '';
+        next unless $uuid;
+        my ($jf) = glob("$projects_dir/*/$uuid.jsonl");
+        next unless $jf && -f $jf;
+
+        if (_jsonl_is_stub($jf)) {
+            $stub_sessions{$s->{pid}} = 1;
+        } else {
+            $used_jsonl{$jf} = 1;
+        }
+    }
+
+    # Second pass: for stubs, find the real JSONL by scanning the same
+    # project dir for recently-modified files with actual messages
+    if (%stub_sessions) {
+        for my $s (@sessions) {
+            next unless $stub_sessions{$s->{pid}};
+            my $uuid = $pid_uuid{$s->{pid}} // '';
+            my ($stub_jf) = glob("$projects_dir/*/$uuid.jsonl");
+            next unless $stub_jf;
+
+            my $proj_dir = dirname($stub_jf);
+            opendir(my $pdh, $proj_dir) or next;
+            my @candidates = map  { "$proj_dir/$_" }
+                             grep { /\.jsonl$/ }
+                             readdir($pdh);
+            closedir($pdh);
+
+            # Sort by mtime descending, pick first non-stub not already used
+            @candidates = sort { (stat($b))[9] <=> (stat($a))[9] } @candidates;
+
+            for my $cf (@candidates) {
+                next if $used_jsonl{$cf};
+                next if $cf eq $stub_jf;
+                next if _jsonl_is_stub($cf);
+
+                # Found a real JSONL — swap the UUID
+                my $real_uuid = basename($cf, '.jsonl');
+                $pid_uuid{$s->{pid}} = $real_uuid;
+                $used_jsonl{$cf} = 1;
+                last;
+            }
+        }
+    }
+}
+
+# ── Step 4: Read JSONL metadata, output display data ─────────────────────────
+for my $s (@sessions) {
+    my $uuid = $pid_uuid{$s->{pid}} // '';
+    my ($sort_epoch, $status, $project, $branch, $time_ago, $topic, $last_msg_text) = (0, 'idle', '', '', '', '', '');
+
+    if ($uuid) {
+        my ($jsonl_file) = glob("$projects_dir/*/$uuid.jsonl");
+
+        if ($jsonl_file && -f $jsonl_file) {
+            $sort_epoch = (stat($jsonl_file))[9];
+
+            if (open(my $fh, '<', $jsonl_file)) {
+                # Read first 50 lines for topic extraction
+                my @first_lines;
+                for (1..50) {
+                    my $line = <$fh>;
+                    last unless defined $line;
+                    push @first_lines, $line;
+                }
+
+                # Seek near end and collect recent entries for status analysis
+                my @tail_lines;
+                my $size = -s $jsonl_file;
+                if ($size > 65536) {
+                    seek($fh, -65536, 2);
+                    <$fh>;  # discard partial line after seek
+                }
+                while (<$fh>) { push @tail_lines, $_ }
+                @tail_lines = @first_lines if !@tail_lines && @first_lines;
+                close($fh);
+
+                # Status detection:
+                #   mtime < 30s                                        → 🔄 working
+                #   mtime old + last assistant has tool_use            → ✋ waiting (tool approval)
+                #   mtime old + last assistant text ends with '?'      → ✋ waiting (question)
+                #   everything else                                    → ✅ done
+                my $last_assistant_text = '';
+                my $last_assistant_has_tool_use = 0;
+                my $found_assistant = 0;
+                for my $raw (reverse @tail_lines) {
+                    my $d = eval { $json->decode($raw) };
+                    next unless $d;
+                    my $t = $d->{type} // '';
+
+                    if (!$last_msg_text && ($t eq 'user' || $t eq 'assistant')) {
+                        my $txt = _extract_msg_text($d);
+                        $last_msg_text = $txt if $txt =~ /\S/;
+                    }
+
+                    if (!$branch && ($d->{gitBranch} // '')) {
+                        $branch = $d->{gitBranch};
+                    }
+                    if (!$project && ($d->{cwd} // '')) {
+                        $project = basename($d->{cwd});
+                    }
+                    if ($t eq 'assistant' && !$found_assistant) {
+                        $found_assistant = 1;
+                        $last_assistant_text = _extract_msg_text($d);
+                        $last_assistant_has_tool_use = _has_tool_use($d);
+                    }
+
+                    last if $branch && $project && $found_assistant;
+                }
+
+                my $age = $now - $sort_epoch;
+                if ($last_assistant_has_tool_use || $last_assistant_text =~ /\?\s*$/) {
+                    $status = 'waiting';
+                } elsif ($age < 5) {
+                    $status = 'working';
+                }
+                # else: idle (default)
+
+                # Time ago
+                if ($sort_epoch > 0) {
+                    my $diff = $now - $sort_epoch;
+                    if    ($diff < 60)    { $time_ago = 'now' }
+                    elsif ($diff < 3600)  { $time_ago = int($diff / 60) . 'm' }
+                    elsif ($diff < 86400) { $time_ago = int($diff / 3600) . 'h' }
+                    else                  { $time_ago = int($diff / 86400) . 'd' }
+                }
+
+                # Extract first user text message as topic
+                for my $line (@first_lines) {
+                    my $data = eval { $json->decode($line) };
+                    next unless $data && ($data->{type} // '') eq 'user';
+
+                    my $msg = $data->{message};
+                    my $text = '';
+                    if (!ref $msg) {
+                        $text = $msg // '';
+                    } elsif (ref $msg eq 'HASH') {
+                        my $content = $msg->{content};
+                        if (!ref $content) {
+                            $text = $content // '';
+                        } elsif (ref $content eq 'ARRAY') {
+                            next if scalar @$content > 5;
+                            for my $block (@$content) {
+                                if (ref $block eq 'HASH' && ($block->{type} // '') eq 'text') {
+                                    $text = $block->{text} // '';
+                                    last;
+                                }
+                            }
+                        }
+                    }
+                    next unless $text;
+
+                    # Collect meaningful lines into topic
+                    my @t_parts;
+                    for my $t_line (split /\n/, $text) {
+                        next if $t_line =~ /^</;
+                        next if $t_line =~ /^Base directory/;
+                        next if $t_line =~ /^# /;
+                        next if $t_line =~ /^\s*$/;
+                        $t_line =~ s/<[^>]*>//g;
+                        $t_line =~ s/^\s+//;
+                        push @t_parts, $t_line;
+                        last if length(join(' ', @t_parts)) >= 300;
+                    }
+                    $topic = join(' ', @t_parts) if @t_parts;
+                    last if $topic;
+                }
+            }
+        }
+    }
+
+    # Fallback for project name
+    $project = basename($s->{cwd}) if !$project && $s->{cwd};
+    $topic = '-- empty chat --' if !$topic;
+
+    # Collect meaningful lines from last message
+    my $last_msg = '';
+    if ($last_msg_text) {
+        my @m_parts;
+        for my $l (split /\n/, $last_msg_text) {
+            next if $l =~ /^</;
+            next if $l =~ /^\s*$/;
+            $l =~ s/^\s+//;
+            push @m_parts, $l;
+            last if length(join(' ', @m_parts)) >= 300;
+        }
+        $last_msg = join(' ', @m_parts) if @m_parts;
+    }
+
+    print join("\x1f", $sort_epoch, $s->{pane_id}, $uuid, $s->{winidx}, $s->{winname}, $status, $project, $branch, $time_ago, $topic, $last_msg), "\n";
+}
+
+sub _has_tool_use {
+    my ($data) = @_;
+    my $msg = $data->{message};
+    return 0 unless $msg;
+    if (ref $msg eq 'HASH') {
+        my $c = $msg->{content};
+        if (ref $c eq 'ARRAY') {
+            for my $b (@$c) {
+                return 1 if ref $b eq 'HASH' && ($b->{type} // '') eq 'tool_use';
+            }
+        }
+    }
+    return 0;
+}
+
+sub _extract_msg_text {
+    my ($data) = @_;
+    my $msg = $data->{message};
+    return '' unless $msg;
+    if (!ref $msg) { return $msg // '' }
+    if (ref $msg eq 'HASH') {
+        my $c = $msg->{content};
+        if (!ref $c) { return $c // '' }
+        if (ref $c eq 'ARRAY') {
+            for my $b (@$c) {
+                if (ref $b eq 'HASH' && ($b->{type} // '') eq 'text') {
+                    return $b->{text} // '';
+                }
+            }
+        }
+    }
+    return '';
+}
+
+sub _jsonl_is_stub {
+    my ($file) = @_;
+    open(my $fh, '<', $file) or return 1;
+    # Check first 20 lines — if none are user/assistant, it's a stub
+    for (1..20) {
+        my $line = <$fh>;
+        last unless defined $line;
+        my $d = eval { $json->decode($line) };
+        next unless $d;
+        my $t = $d->{type} // '';
+        if ($t eq 'user' || $t eq 'assistant') {
+            close($fh);
+            return 0;
+        }
+    }
+    close($fh);
+    return 1;
+}
+
+sub _last_line_field {
+    my ($file, $field) = @_;
+    open(my $fh, '<', $file) or return '';
+    my $size = -s $file;
+    if ($size > 8192) {
+        seek($fh, -8192, 2);
+        <$fh>;
+    }
+    my $last;
+    while (<$fh>) { $last = $_ }
+    close($fh);
+    return '' unless $last;
+    my $data = eval { JSON::PP->new->utf8->decode($last) };
+    return ($data && $data->{$field}) ? $data->{$field} : '';
+}
+PERL
+)
+
+[[ -z "$session_data" ]] && exit 0
+
+# ── Step 5: Fetch PR titles (optional, triggered by FETCH_PR=1) ──────────────
+declare -A pr_titles
+if [[ "${FETCH_PR:-}" == "1" ]]; then
+    # Collect unique cwd+branch pairs, launch parallel gh calls
+    declare -A pr_pids   # bg_pid → key
+    declare -A pr_tmpfiles
+    while IFS=$'\x1f' read -r _epoch _pane _uuid _widx _wname _status _project branch _time _topic _msg; do
+        [[ -z "$branch" ]] && continue
+        # Find cwd from session data (use pane_cwd if available)
+        cwd=""
+        for pid in "${!pane_shell_pid[@]}"; do
+            if [[ "${pane_cwd[$pid]:-}" != "" ]]; then
+                # Match by pane_id
+                if [[ "$pid" == "$_pane" ]]; then
+                    cwd="${pane_cwd[$pid]}"
+                    break
+                fi
+            fi
+        done
+        [[ -z "$cwd" ]] && continue
+        key="${cwd}:${branch}"
+        [[ -n "${pr_titles[$key]+x}" ]] && continue
+        pr_titles["$key"]=""  # mark as in-flight
+        tmp=$(mktemp)
+        pr_tmpfiles["$key"]="$tmp"
+        (cd "$cwd" 2>/dev/null && gh pr view "$branch" --json title -q .title > "$tmp" 2>/dev/null) &
+        pr_pids[$!]="$key"
+    done <<< "$session_data"
+
+    # Wait for all and collect results
+    for bg_pid in "${!pr_pids[@]}"; do
+        wait "$bg_pid" 2>/dev/null || true
+        key="${pr_pids[$bg_pid]}"
+        tmp="${pr_tmpfiles[$key]}"
+        if [[ -f "$tmp" && -s "$tmp" ]]; then
+            pr_titles["$key"]=$(head -1 "$tmp")
+        fi
+        rm -f "$tmp"
+    done
+fi
+
+# ── Step 6: Format into null-separated fzf-ready entries, sorted ─────────────
+GREEN=$'\033[1;32m'
+current_pane="${CLAUDE_SESSIONS_CURRENT_PANE:-}"
+term_width="${COLUMNS:-$(tput cols 2>/dev/null || echo 120)}"
+indent="    "
+msg_width=$(( term_width - 4 - 2 ))
+[[ $msg_width -lt 40 ]] && msg_width=40
+arrow_width=$(( msg_width - 2 ))  # account for "↳ " prefix
+lines=()
+
+while IFS=$'\x1f' read -r sort_epoch pane_id uuid winidx winname status project branch time_ago topic last_msg; do
+    case "$status" in
+        working) status_icon="🔄"; status_color="$YELLOW" ;;
+        waiting) status_icon="✋"; status_color="$CYAN" ;;
+        *)       status_icon="✅"; status_color="" ;;
+    esac
+
+    # Window label: prefer window name over index, skip generic names
+    win_label="$winidx"
+    if [[ -n "$winname" && "$winname" != "zsh" && "$winname" != "bash" && "$winname" != "claude" ]]; then
+        win_label="${winidx}:${winname}"
+    fi
+
+    # PR title lookup
+    pr_label=""
+    if [[ "${FETCH_PR:-}" == "1" && -n "$branch" ]]; then
+        for pid in "${!pane_shell_pid[@]}"; do
+            if [[ "$pid" == "$pane_id" ]]; then
+                cwd="${pane_cwd[$pid]:-}"
+                key="${cwd}:${branch}"
+                if [[ -n "${pr_titles[$key]+x}" && -n "${pr_titles[$key]}" ]]; then
+                    pr_label="${pr_titles[$key]}"
+                fi
+                break
+            fi
+        done
+    fi
+
+    printf -v line1 "%s%s%s %s%-8s%s %s%-4s%s %s%-15s%s %s%s%s" \
+        "$status_color" "$status_icon" "$RESET" \
+        "$DIM" "$win_label" "$RESET" \
+        "$DIM" "$time_ago" "$RESET" \
+        "$DIM" "$project" "$RESET" \
+        "$DIM" "$branch" "$RESET"
+
+    if [[ -n "$pr_label" ]]; then
+        line1+="  ${GREEN}PR: ${pr_label}${RESET}"
+    fi
+
+    display="${line1}"
+
+    # Word-wrap topic (initial message), up to 3 lines
+    if [[ "$pane_id" == "$current_pane" ]]; then
+        pin="📌  "
+    else
+        pin="$indent"
+    fi
+    first=true
+    while IFS= read -r wline; do
+        if $first; then
+            display+=$'\n'"${pin}${BOLD}${wline}${RESET}"
+            first=false
+        else
+            display+=$'\n'"${indent}${BOLD}${wline}${RESET}"
+        fi
+    done < <(printf '%s\n' "$topic" | fold -s -w "$msg_width" | head -3)
+
+    # Word-wrap last message, up to 2 lines
+    if [[ -n "$last_msg" && "$last_msg" != "$topic" ]]; then
+        first=true
+        while IFS= read -r wline; do
+            if $first; then
+                display+=$'\n'"${indent}${DIM}↳ ${wline}${RESET}"
+                first=false
+            else
+                display+=$'\n'"${indent}${DIM}  ${wline}${RESET}"
+            fi
+        done < <(printf '%s\n' "$last_msg" | fold -s -w "$arrow_width" | head -2)
+    fi
+
+    lines+=("${sort_epoch}|${pane_id}|${uuid}|${display}")
+done <<< "$session_data"
+
+[[ ${#lines[@]} -eq 0 ]] && exit 0
+
+# Output: null-separated, sorted by sort_epoch descending
+printf '%s\0' "${lines[@]}" | sort -z -t'|' -k1,1nr

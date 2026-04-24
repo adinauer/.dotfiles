@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Wrapper: opens picker popup, then opens the selected popup
+rm -f /tmp/tmux-popup-choice
+tmux display-popup -E -w 40% -h 40% -d "$1" "$HOME/.local/bin/tmux-popup-picker" || true
+if [[ -f /tmp/tmux-popup-choice ]]; then
+  cmd=$(cat /tmp/tmux-popup-choice)
+  rm -f /tmp/tmux-popup-choice
+  eval "tmux $cmd"
+fi
+exit 0
