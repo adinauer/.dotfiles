@@ -1,0 +1,22 @@
+# OS
+.DS_Store
+
+# Sessions (JSONL logs)
+agent/sessions/
+
+# History and todos
+history/
+
+# Auth credentials
+agent/auth.json
+
+# Cloned git repos (packages/skills installed via git)
+agent/git/
+
+.pi/
+agent/pi-crash.log
+
+sdk-team/deliberations/
+sdk-team/memos/
+sdk-team/briefs/
+sdk-team/expertise/

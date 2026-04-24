@@ -1,0 +1,49 @@
+version: 3
+paths:
+  root: ~/.pi/sdk-team
+  briefs_dir: briefs
+  memos_dir: memos
+  concerns_dir: concerns
+  expertise_dir: expertise
+  deliberations_dir: deliberations
+  teams_dir: teams
+
+default-team: standard
+
+limits:
+  min_time_minutes: 2
+  max_time_minutes: 40
+  min_budget_usd: 0.25
+  max_budget_usd: 10.00
+
+control:
+  grace_period_seconds: 30
+  worker_timeout_seconds: 300
+  max_parallel: 8
+  prewarm_at_begin: true
+  prewarm_startup_gap_ms: 700
+  context_soft_limit_ratio: 0.8
+  tmux: true
+
+brief:
+  required_headings:
+    - "Situation"
+    - "Spec"
+    - "Existing Implementations in Other SDKs"
+    - "Constraints"
+    - "Key Question"
+
+memo:
+  required_headings:
+    - "Options Considered"
+    - "Ranked Recommendations"
+    - "Team Member Stances"
+    - "Dissent & Tensions"
+    - "Trade-offs Table"
+    - "Next Actions"
+    - "Deliberation Summary"
+
+templates:
+  leader: templates/leader.md
+  member: templates/member.md
+  scout: templates/scout.md

@@ -1,0 +1,529 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_PATH="${HOP_CONFIG_PATH:-$HOME/.hop.conf}"
+FEATURES_DIR="$HOME/dev/obsidian/Sentry/Features"
+SDK_TEAM_ROOT="$HOME/.pi/sdk-team"
+SDK_TEAM_EXTENSION="$HOME/.pi/extensions/sdk-team/index.ts"
+RESEARCH_EXTENSION="$HOME/.pi/extensions/research-mode"
+PI_BIN="pi"
+TEAM_ENV_VAR="PI_SDK_TEAM"
+MEMO_TARGET_ENV_VAR="PI_SDK_TEAM_MEMO_TARGET"
+BRAVE_API_KEY_VALUE=""
+
+TOPIC=""
+STEP=""
+TEAM=""
+FOCUS=""
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+trim() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+strip_wrapping_quotes() {
+  local value="$1"
+  if [[ "$value" == \"*\" && "$value" == *\" ]]; then
+    value="${value:1:${#value}-2}"
+  elif [[ "$value" == \'*\' && "$value" == *\' ]]; then
+    value="${value:1:${#value}-2}"
+  fi
+  printf '%s' "$value"
+}
+
+canonicalize_step() {
+  local raw="${1,,}"
+  raw="${raw//_/ }"
+  raw="${raw//-/ }"
+  raw="$(echo "$raw" | xargs)"
+  case "$raw" in
+    1|research) echo "research" ;;
+    2|"team discussion"|team) echo "team-discussion" ;;
+    3|plan|planning) echo "plan" ;;
+    4|implement|implementation) echo "implement" ;;
+    5|"team review"|review) echo "team-review" ;;
+    6|fix|fixes) echo "fix" ;;
+    *) die "Unknown step: $1" ;;
+  esac
+}
+
+current_topic_hint() {
+  local raw=""
+  if [[ -n "${TMUX:-}" ]]; then
+    raw="$(tmux display-message -p '#{window_name}' 2>/dev/null || true)"
+  fi
+  raw="${raw#sq: }"
+  # Strip suffix after pipe (e.g. "topic | note") and any trailing whitespace
+  raw="${raw%%|*}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  printf '%s' "$raw"
+}
+
+expand_home() {
+  local value="$1"
+  if [[ "$value" == "~" ]]; then
+    printf '%s' "$HOME"
+  elif [[ "$value" == "~/"* ]]; then
+    printf '%s' "$HOME/${value:2}"
+  else
+    printf '%s' "$value"
+  fi
+}
+
+apply_hop_config_value() {
+  local key="$1"
+  local value="$2"
+
+  case "$key" in
+    brave_api_key) BRAVE_API_KEY_VALUE="$value" ;;
+    features_dir) FEATURES_DIR="$(expand_home "$value")" ;;
+    sdk_team_root) SDK_TEAM_ROOT="$(expand_home "$value")" ;;
+    sdk_team_extension) SDK_TEAM_EXTENSION="$(expand_home "$value")" ;;
+    research_extension) RESEARCH_EXTENSION="$(expand_home "$value")" ;;
+    pi_bin) PI_BIN="$value" ;;
+    *) die "Unknown config key in $CONFIG_PATH: $key" ;;
+  esac
+}
+
+load_hop_config() {
+  [[ -f "$CONFIG_PATH" ]] || return 0
+
+  local line line_no key value
+  line_no=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line_no=$((line_no + 1))
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" == *=* ]] || die "Invalid config line $line_no in $CONFIG_PATH: expected key=value"
+
+    key="$(trim "${line%%=*}")"
+    value="$(trim "${line#*=}")"
+    value="$(strip_wrapping_quotes "$value")"
+    [[ -n "$key" ]] || die "Invalid config line $line_no in $CONFIG_PATH: empty key"
+
+    apply_hop_config_value "$key" "$value"
+  done < "$CONFIG_PATH"
+}
+
+apply_env_overrides() {
+  [[ -n "${HOP_FEATURES_DIR:-}" ]] && FEATURES_DIR="$HOP_FEATURES_DIR"
+  [[ -n "${HOP_SDK_TEAM_ROOT:-}" ]] && SDK_TEAM_ROOT="$HOP_SDK_TEAM_ROOT"
+  [[ -n "${HOP_SDK_TEAM_EXTENSION:-}" ]] && SDK_TEAM_EXTENSION="$HOP_SDK_TEAM_EXTENSION"
+  [[ -n "${HOP_RESEARCH_EXTENSION:-}" ]] && RESEARCH_EXTENSION="$HOP_RESEARCH_EXTENSION"
+  [[ -n "${HOP_PI_BIN:-}" ]] && PI_BIN="$HOP_PI_BIN"
+  [[ -n "${BRAVE_API_KEY:-}" ]] && BRAVE_API_KEY_VALUE="$BRAVE_API_KEY"
+  return 0
+}
+
+prompt_new_topic() {
+  require_cmd fzf
+  local name
+  name=$(printf '' | fzf \
+    --prompt="New topic: " \
+    --header="Type a topic name and press Enter (Esc to cancel)" \
+    --print-query \
+    --no-sort \
+    --height=5 | head -1) || true
+  [[ -n "$name" ]] || die "Topic is required"
+  printf '%s' "$name"
+}
+
+select_topic() {
+  require_cmd fzf
+  mkdir -p "$FEATURES_DIR"
+
+  local hint selected topic
+  hint="$(current_topic_hint)"
+
+  local options=()
+  options+=("⊕ New topic...")
+  if [[ -n "$hint" && ! -d "$FEATURES_DIR/$hint" ]]; then
+    options+=("⊕ Create '$hint'")
+  fi
+
+  while IFS= read -r dir; do
+    options+=("$dir")
+  done < <(cd "$FEATURES_DIR" && find . -mindepth 1 -type d | sed 's#^\./##' | sort)
+
+  if [[ -n "$hint" && -d "$FEATURES_DIR/$hint" ]]; then
+    local reordered=("$hint")
+    local item
+    for item in "${options[@]}"; do
+      [[ "$item" == "$hint" ]] && continue
+      reordered+=("$item")
+    done
+    options=("${reordered[@]}")
+  fi
+
+  selected=$(printf '%s\n' "${options[@]}" | fzf \
+    --layout=reverse \
+    --height=20 \
+    --header="Topic:" \
+    --no-info \
+    --no-sort) || true
+
+  [[ -n "$selected" ]] || die "Aborted"
+
+  case "$selected" in
+    "⊕ New topic...")
+      topic="$(prompt_new_topic)"
+      ;;
+    "⊕ Create '"*"'")
+      topic="${selected#⊕ Create '}"
+      topic="${topic%'}"
+      ;;
+    *)
+      topic="$selected"
+      ;;
+  esac
+
+  mkdir -p "$FEATURES_DIR/$topic"
+  printf '%s' "$topic"
+}
+
+latest_numbered_path() {
+  local dir="$1"
+  local stem="$2"
+  local candidate name n
+  local best=""
+  local best_n=0
+
+  [[ -d "$dir" ]] || return 0
+
+  while IFS= read -r candidate; do
+    name="$(basename "$candidate")"
+    if [[ "$name" == "$stem.md" ]]; then
+      n=1
+    elif [[ "$name" =~ ^${stem}([0-9]+)\.md$ ]]; then
+      n="${BASH_REMATCH[1]}"
+    else
+      continue
+    fi
+
+    if (( n > best_n )); then
+      best_n="$n"
+      best="$candidate"
+    fi
+  done < <(find "$dir" -maxdepth 1 -type f \( -name "$stem.md" -o -name "$stem[0-9]*.md" \) | sort)
+
+  printf '%s' "$best"
+}
+
+next_numbered_path() {
+  local dir="$1"
+  local stem="$2"
+  local path
+  local n=1
+
+  while true; do
+    if [[ "$n" -eq 1 ]]; then
+      path="$dir/$stem.md"
+    else
+      path="$dir/${stem}${n}.md"
+    fi
+
+    if [[ ! -e "$path" ]]; then
+      printf '%s' "$path"
+      return 0
+    fi
+
+    n=$((n + 1))
+  done
+}
+
+require_latest_numbered_path() {
+  local dir="$1"
+  local stem="$2"
+  local label="$3"
+  local path
+
+  path="$(latest_numbered_path "$dir" "$stem")"
+  [[ -n "$path" ]] || die "Missing ${label} file in $dir (${stem}.md, ${stem}2.md, ...)"
+  printf '%s' "$path"
+}
+
+step_status_suffix() {
+  local step="$1"
+  local stem=""
+
+  case "$step" in
+    research) stem="research" ;;
+    team-discussion) stem="memo" ;;
+    plan) stem="plan" ;;
+    *) printf '' && return ;;
+  esac
+
+  if [[ -n "$(latest_numbered_path "$FEATURES_DIR/$TOPIC" "$stem")" ]]; then
+    printf '  ✅'
+  else
+    printf '  🔮'
+  fi
+}
+
+select_step() {
+  require_cmd fzf
+  local selected
+  selected=$(printf '%s\n' \
+    "1. research$(step_status_suffix research)" \
+    "2. team discussion$(step_status_suffix team-discussion)" \
+    "3. plan$(step_status_suffix plan)" \
+    "4. implement" \
+    "5. team review" \
+    "6. fix" \
+    | fzf --layout=reverse --height=10 --header="Step:" --no-info) || true
+
+  [[ -n "$selected" ]] || die "Aborted"
+
+  case "${selected%%.*}" in
+    1) echo "research" ;;
+    2) echo "team-discussion" ;;
+    3) echo "plan" ;;
+    4) echo "implement" ;;
+    5) echo "team-review" ;;
+    6) echo "fix" ;;
+    *) die "Unknown step selection: $selected" ;;
+  esac
+}
+
+get_default_team() {
+  local cfg="$SDK_TEAM_ROOT/config.yml"
+  [[ -f "$cfg" ]] || return 0
+  awk -F': *' '/^default-team:/{print $2; exit}' "$cfg"
+}
+
+select_team() {
+  require_cmd fzf
+  local default selected
+  default="$(get_default_team)"
+
+  local teams=()
+  while IFS= read -r team; do
+    [[ "$team" == "pr-review" ]] && continue
+    teams+=("$team")
+  done < <(find "$SDK_TEAM_ROOT/teams" -mindepth 1 -maxdepth 1 -name '*.yml' -exec basename {} .yml \; | sort)
+
+  [[ ${#teams[@]} -gt 0 ]] || die "No sdk-team team files found in $SDK_TEAM_ROOT/teams"
+
+  if [[ -n "$default" ]]; then
+    local reordered=()
+    local item
+    for item in "$default" "${teams[@]}"; do
+      [[ -z "$item" ]] && continue
+      [[ " ${reordered[*]} " == *" $item "* ]] && continue
+      reordered+=("$item")
+    done
+    teams=("${reordered[@]}")
+  fi
+
+  selected=$(printf '%s\n' "${teams[@]}" | fzf \
+    --layout=reverse \
+    --height=10 \
+    --header="Team:" \
+    --no-info \
+    --no-sort) || true
+
+  [[ -n "$selected" ]] || die "Aborted"
+  printf '%s' "$selected"
+}
+
+select_pr_from_plan() {
+  local plan_path="$1"
+  [[ -f "$plan_path" ]] || return 0
+
+  local prs=()
+  while IFS= read -r line; do
+    prs+=("$line")
+  done < <(grep -E '^### PR [0-9]+:' "$plan_path" | sed 's/^### //')
+
+  [[ ${#prs[@]} -gt 0 ]] || return 0
+
+  require_cmd fzf
+  local selected
+  selected=$(printf '%s\n' "General / decide in session" "${prs[@]}" | fzf \
+    --layout=reverse \
+    --height=15 \
+    --header="Focus:" \
+    --no-info) || true
+
+  [[ -n "$selected" ]] || die "Aborted"
+  [[ "$selected" == "General / decide in session" ]] && return 0
+  printf '%s' "$selected"
+}
+
+select_review_file() {
+  local topic_dir="$1"
+  local review_files=()
+  local file selected
+
+  while IFS= read -r file; do
+    review_files+=("$file")
+  done < <(find "$topic_dir" -maxdepth 1 -type f \( -name 'review.md' -o -name 'review[0-9]*.md' \) | sort -rV)
+
+  case "${#review_files[@]}" in
+    0)
+      return 0
+      ;;
+    1)
+      printf '%s' "${review_files[0]}"
+      return 0
+      ;;
+  esac
+
+  require_cmd fzf
+  selected=$(printf '%s\n' "${review_files[@]}" | while IFS= read -r file; do basename "$file"; done | fzf \
+    --layout=reverse \
+    --height=15 \
+    --header="Review file:" \
+    --no-info) || true
+
+  [[ -n "$selected" ]] || die "Aborted"
+
+  for file in "${review_files[@]}"; do
+    [[ "$(basename "$file")" == "$selected" ]] && printf '%s' "$file" && return 0
+  done
+
+  die "Unknown review selection: $selected"
+}
+
+run_session() {
+  local -a env_args=()
+  local -a cmd=("$PI_BIN")
+
+  case "$STEP" in
+    research)
+      [[ -n "$BRAVE_API_KEY_VALUE" ]] || die "BRAVE_API_KEY is required for research"
+      local cwd topic_dir brief_path research_path research_name prompt
+      cwd="$(pwd -P)"
+      topic_dir="$FEATURES_DIR/$TOPIC"
+      brief_path="$(require_latest_numbered_path "$topic_dir" brief brief)"
+      research_path="$(next_numbered_path "$topic_dir" research)"
+      research_name="$(basename "$research_path")"
+      prompt="Context files:
+- $brief_path
+
+Task:
+I need to come up with a $research_name (place it next to brief.md at $research_path) that lists all possible ways to tackle what's described in brief.md. There's likely multiple options available for implementation, do not chose any yourself. Your job is to collect information for a team to discuss. The team cannot search the internet but you can so you have to collect any information that might be relevant for the team. If you come across information that seems to render an approach unusable, do not skip documenting it, rather document it and add the info you think makes it unusable. Try to research multiple approaches, even if one seems favorable."
+      env_args+=(
+        "RESEARCH_ALLOWED_READ=$topic_dir,$cwd"
+        "RESEARCH_OUTPUT=$research_path"
+        "BRAVE_API_KEY=$BRAVE_API_KEY_VALUE"
+      )
+      cmd+=(--no-builtin-tools --no-extensions --no-skills -e "$RESEARCH_EXTENSION" "@$brief_path" "$prompt")
+      ;;
+
+    team-discussion)
+      local topic_dir brief_path memo_path
+      topic_dir="$FEATURES_DIR/$TOPIC"
+      brief_path="$(require_latest_numbered_path "$topic_dir" brief brief)"
+      memo_path="$(next_numbered_path "$topic_dir" memo)"
+      [[ -n "$TEAM" ]] || TEAM="$(select_team)"
+      env_args+=("$TEAM_ENV_VAR=$TEAM" "$MEMO_TARGET_ENV_VAR=$memo_path")
+      cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-begin $brief_path")
+      ;;
+
+    plan)
+      local topic_dir brief_path research_path memo_path plan_path plan_name prompt
+      topic_dir="$FEATURES_DIR/$TOPIC"
+      brief_path="$(require_latest_numbered_path "$topic_dir" brief brief)"
+      research_path="$(require_latest_numbered_path "$topic_dir" research research)"
+      memo_path="$(require_latest_numbered_path "$topic_dir" memo memo)"
+      plan_path="$(next_numbered_path "$topic_dir" plan)"
+      plan_name="$(basename "$plan_path")"
+      prompt="Context files:
+- $brief_path
+- $research_path
+- $memo_path
+
+Task:
+I need to come up with a $plan_name (place it next to research.md at $plan_path) that details how to implement the changes. If the change is big enough it should be split into a stack of multiple PRs that are easy to review. I did some research (research.md) and had a team discuss it (memo.md), use that as input. There's likely multiple options available for implementation, ask me which one in that case."
+      cmd+=("@$brief_path" "@$research_path" "@$memo_path" "$prompt")
+      ;;
+
+    implement)
+      local implement_plan prompt_implement
+      implement_plan="$(require_latest_numbered_path "$FEATURES_DIR/$TOPIC" plan plan)"
+      if [[ -z "$FOCUS" ]]; then
+        FOCUS="$(select_pr_from_plan "$implement_plan")"
+      fi
+      prompt_implement="Read the plan and implement one reviewable slice from it in the current repository."
+      if [[ -n "$FOCUS" ]]; then
+        prompt_implement+=" Focus on $FOCUS only."
+      else
+        prompt_implement+=" If the plan defines multiple PRs, help me pick the right slice before making changes."
+      fi
+      cmd+=("@$implement_plan" "$prompt_implement")
+      ;;
+
+    team-review)
+      local topic_dir research_path memo_path plan_path review_path review_name prompt
+      topic_dir="$FEATURES_DIR/$TOPIC"
+      research_path="$(require_latest_numbered_path "$topic_dir" research research)"
+      memo_path="$(require_latest_numbered_path "$topic_dir" memo memo)"
+      plan_path="$(require_latest_numbered_path "$topic_dir" plan plan)"
+      review_path="$(next_numbered_path "$topic_dir" review)"
+      review_name="$(basename "$review_path")"
+      local review_num review_id_prefix
+      if [[ "$review_name" =~ ^review([0-9]+)\.md$ ]]; then
+        review_num="${BASH_REMATCH[1]}"
+      else
+        review_num=1
+      fi
+      review_id_prefix="R${review_num}-F"
+      prompt="Before you begin the actual review, ask me which PR or PR stack to review and what specifically to review, for example the full PR stack, just this PR, or the top 2 PRs on the stack. Do not start the review until I answer.
+
+Context files:
+- $research_path
+- $memo_path
+- $plan_path
+
+Task:
+I need review this PR / PR stack and create a $review_name file next to plan.md at $review_path. Do not overwrite an existing review file. There is a plan that served as base (plan.md). Initial research is available in research.md. A team discussed the changes before implementation started (memo.md).
+
+Assign every finding a stable id of the form ${review_id_prefix}001, ${review_id_prefix}002, ... (zero-padded to three digits, numbered in the order they appear in the review). The id must be visible in the finding heading so it can be referenced later during fix sessions."
+      cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review $prompt")
+      ;;
+
+    fix)
+      local topic_dir fix_plan fix_review prompt_fix
+      topic_dir="$FEATURES_DIR/$TOPIC"
+      fix_plan="$(latest_numbered_path "$topic_dir" plan)"
+      fix_review="$(select_review_file "$topic_dir")"
+      prompt_fix="Help me fix review findings in the current repository."
+      if [[ -n "$fix_plan" ]]; then
+        prompt_fix="Read the plan and help me fix review findings for the current branch."
+        cmd+=("@$fix_plan")
+      fi
+      if [[ -n "$fix_review" ]]; then
+        prompt_fix+=" Use review findings from $fix_review. Before making any changes, list the findings (by their ids, e.g. R1-F001) and ask me which finding to address. Do not start fixing until I answer."
+        cmd+=("@$fix_review")
+      fi
+      cmd+=("$prompt_fix")
+      ;;
+  esac
+
+  exec env "${env_args[@]}" "${cmd[@]}"
+}
+
+[[ $# -eq 0 ]] || die "hop is interactive-only for now. Run it without arguments."
+
+load_hop_config
+apply_env_overrides
+
+require_cmd "$PI_BIN"
+
+TOPIC="$(select_topic)"
+STEP="$(select_step)"
+
+run_session
