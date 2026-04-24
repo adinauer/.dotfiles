@@ -1,2 +1,26 @@
+# OS
+.DS_Store
+
+# Neovim plugins
 .config/nvim/pack/
 
+# pi: sessions (JSONL logs)
+.pi/agent/sessions/
+
+# pi: history and todos
+.pi/history/
+
+# pi: auth credentials
+.pi/agent/auth.json
+
+# pi: cloned git repos (packages/skills installed via git)
+.pi/agent/git/
+
+# pi: crash log
+.pi/agent/pi-crash.log
+
+# pi: sdk-team working dirs
+.pi/sdk-team/deliberations/
+.pi/sdk-team/memos/
+.pi/sdk-team/briefs/
+.pi/sdk-team/expertise/
