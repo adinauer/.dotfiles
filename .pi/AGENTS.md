@@ -25,6 +25,19 @@ Search these two directories only — do NOT `find` across the entire home direc
 find ~/.pi/agent/sessions ~/.claude/projects -name '*<partial-id>*' -type f
 ```
 
+## Working Notes Lookup
+
+When asked to read/find files like `research.md`, `review.md`, `plan.md`, `memo.md`, or numbered variants (`review9.md`, `plan2.md`, etc.) without an explicit path, they are typically in:
+
+```
+/Users/adinauer/dev/obsidian/Sentry/Features/
+```
+
+Look there first — do NOT `find` across the entire home directory. Use:
+```bash
+find /Users/adinauer/dev/obsidian/Sentry/Features -name '<filename>' -type f
+```
+
 ## Git
 
 - **Never use `git push --force` or `git push --force-with-lease`.**
