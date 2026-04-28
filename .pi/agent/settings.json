@@ -1,18 +1,18 @@
 {
-  "lastChangelogVersion": "0.70.2",
-  "defaultProvider": "anthropic",
-  "defaultModel": "claude-opus-4-7",
+  "lastChangelogVersion": "0.70.5",
+  "defaultProvider": "github-copilot",
+  "defaultModel": "gpt-5.4",
   "defaultThinkingLevel": "high",
   "skills": [
     "~/.claude/skills"
   ],
   "hideThinkingBlock": false,
   "enabledModels": [
-    "openai-codex/gpt-5.3-codex",
     "anthropic/claude-haiku-4-5",
     "anthropic/claude-opus-4-6",
     "anthropic/claude-sonnet-4-6",
-    "openai-codex/gpt-5.4",
-    "anthropic/claude-opus-4-7"
+    "anthropic/claude-opus-4-7",
+    "github-copilot/gpt-5.4",
+    "github-copilot/gpt-5.3-codex"
   ]
 }
