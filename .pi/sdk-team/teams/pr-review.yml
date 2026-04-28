@@ -89,9 +89,9 @@ members:
     scratch-pad: expertise/ecosystem-scratch-pad.md
 
 scouts:
-  - id: pr-stack
-    name: "PR Stack"
+  - id: review-scout
+    name: "Review Scout"
     model: anthropic/claude-haiku-4-5
     color: "#94A3B8"
     recon: true
-    instructions-file: scouts/pr-stack.md
+    instructions-file: scouts/review-scout.md
