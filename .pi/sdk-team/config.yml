@@ -14,7 +14,7 @@ limits:
   min_time_minutes: 2
   max_time_minutes: 40
   min_budget_usd: 0.25
-  max_budget_usd: 10.00
+  max_budget_usd: 50.00
 
 control:
   grace_period_seconds: 30
