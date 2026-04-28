@@ -1,7 +1,7 @@
 leader:
   id: sdk-engineer
   name: "SDK Engineer"
-  model: anthropic/claude-sonnet-4-6
+  model: openai-codex/gpt-5.4
   thinking: medium
   color: "#8B5CF6"
   temperament: "Calm facilitator, synthesis-first, seeks convergence without hiding disagreement"
@@ -84,7 +84,7 @@ members:
 
   - id: backend
     name: "Backend"
-    model: anthropic/claude-sonnet-4-6
+    model: openai-codex/gpt-5.4
     thinking: medium
     color: "#3B82F6"
     temperament: "Systems-oriented and standards-minded"
@@ -95,7 +95,7 @@ members:
 
   - id: otel
     name: "OpenTelemetry"
-    model: anthropic/claude-sonnet-4-6
+    model: openai-codex/gpt-5.4
     thinking: medium
     color: "#3B82F6"
     temperament: "Systems-oriented and standards-minded"
@@ -128,7 +128,7 @@ members:
 
   - id: customer
     name: "Customer"
-    model: anthropic/claude-sonnet-4-6
+    model: anthropic/claude-opus-4-7
     thinking: medium
     color: "#06B6D4"
     temperament: "Empathetic and upgrade-aware"

@@ -1,7 +1,7 @@
 leader:
   id: sdk-engineer
   name: "SDK Engineer"
-  model: anthropic/claude-opus-4-7
+  model: openai-codex/gpt-5.4
   thinking: high
   color: "#8B5CF6"
   temperament: "Calm facilitator, synthesis-first, seeks convergence without hiding disagreement"
@@ -13,7 +13,7 @@ leader:
 members:
   - id: correctness
     name: "Correctness"
-    model: anthropic/claude-opus-4-7
+    model: openai-codex/gpt-5.4
     thinking: medium
     color: "#3B82F6"
     temperament: "Methodical and evidence-driven"
@@ -24,7 +24,7 @@ members:
 
   - id: guardian
     name: "Guardian"
-    model: anthropic/claude-sonnet-4-6
+    model: anthropic/claude-opus-4-7
     thinking: medium
     color: "#EF4444"
     temperament: "Skeptical and longevity-focused"
@@ -35,7 +35,7 @@ members:
 
   - id: android
     name: "Android"
-    model: anthropic/claude-opus-4-7
+    model: openai-codex/gpt-5.4
     thinking: medium
     color: "#22C55E"
     temperament: "Mobile-first realist"
@@ -46,7 +46,7 @@ members:
 
   - id: backend
     name: "Backend"
-    model: anthropic/claude-opus-4-7
+    model: openai-codex/gpt-5.4
     thinking: high
     color: "#6366F1"
     temperament: "Systems-oriented and reliability-focused"
