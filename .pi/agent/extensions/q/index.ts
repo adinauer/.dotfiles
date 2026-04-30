@@ -187,18 +187,38 @@ async function loadQueuedPrompt(ctx: ExtensionCommandContext): Promise<void> {
 	ctx.ui.notify("Queued prompt loaded into editor", "info");
 }
 
+async function updateStatus(ctx: { ui: { setStatus(id: string, text: string | undefined): void }; cwd: string }): Promise<void> {
+	const store = await loadStore();
+	const pending = getUnusedEntries(store, ctx.cwd).length;
+	if (pending > 0) {
+		ctx.ui.setStatus("q", `💭 ${pending}`);
+	} else {
+		ctx.ui.setStatus("q", undefined);
+	}
+}
+
 export default function promptQueue(pi: ExtensionAPI) {
-	pi.registerCommand("q", {
+	pi.on("session_start", async (_event, ctx) => {
+		await updateStatus(ctx);
+	});
+
+	pi.on("session_switch", async (_event, ctx) => {
+		await updateStatus(ctx);
+	});
+
+	pi.registerCommand("qq", {
 		description: "Queue a prompt for later, or pick one to load into the editor",
 		handler: async (args, ctx) => {
 			const text = args.trim();
 			if (text.length > 0) {
 				const pending = await enqueuePrompt(text, ctx.cwd);
 				ctx.ui.notify(`Queued for later (${pending} pending)`, "info");
+				await updateStatus(ctx);
 				return;
 			}
 
 			await loadQueuedPrompt(ctx);
+			await updateStatus(ctx);
 		},
 	});
 }
