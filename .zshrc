@@ -33,3 +33,4 @@ esac
 # Side quest - isolated repo clone for investigations
 alias sq='source ~/.local/bin/side-quest'
 alias q='source ~/.local/bin/main-quest'
+alias mypr='$HOME/.local/bin/mypr'

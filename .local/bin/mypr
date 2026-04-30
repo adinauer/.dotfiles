@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Interactive PR picker for open GitHub pull requests authored by the current user."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import webbrowser
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SENTRY_REVIEWERS = {"sentry", "getsentry-bot", "sentry-io", "sentry-io[bot]", "sentrybot", "sentry-bot"}
+CURSOR_REVIEWERS = {"cursor", "cursor[bot]"}
+BOT_REVIEWERS = SENTRY_REVIEWERS | CURSOR_REVIEWERS | {"github-actions", "github-actions[bot]", "dependabot", "dependabot[bot]"}
+
+STATUS_APPROVED = "✅"
+STATUS_COMMENTED = "💬"
+STATUS_PENDING = "⏳"
+STATUS_CHANGES = "❌"
+
+GRAPHQL_QUERY = """
+query($search: String!, $after: String) {
+  search(query: $search, type: ISSUE, first: 100, after: $after) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      ... on PullRequest {
+        number
+        title
+        url
+        updatedAt
+        createdAt
+        isDraft
+        reviewDecision
+        baseRefName
+        headRefName
+        author {
+          login
+        }
+        repository {
+          nameWithOwner
+        }
+        comments(first: 50) {
+          totalCount
+          nodes {
+            author {
+              login
+            }
+          }
+        }
+        reviews(last: 50) {
+          nodes {
+            state
+            submittedAt
+            author {
+              login
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def run_cmd(args: list[str], cwd: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, cwd=cwd, check=check, text=True, capture_output=True)
+
+
+def die(message: str, exit_code: int = 1) -> None:
+    print(f"pr: {message}", file=sys.stderr)
+    raise SystemExit(exit_code)
+
+
+def log(verbose: bool, message: str) -> None:
+    if verbose:
+        print(f"pr: {message}", file=sys.stderr)
+
+
+def require_tool(name: str) -> None:
+    if not shutil_which(name):
+        die(f"required command not found: {name}")
+
+
+def shutil_which(name: str) -> str | None:
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def github_username() -> str:
+    try:
+        return run_cmd(["gh", "api", "user", "--jq", ".login"]).stdout.strip()
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.strip()
+        die(f"failed to get GitHub username via gh. Is gh authenticated? {stderr}")
+
+
+def fetch_open_prs(username: str, verbose: bool = False) -> list[dict[str, Any]]:
+    search = f"author:{username} type:pr state:open archived:false"
+    prs: list[dict[str, Any]] = []
+    after: str | None = None
+    page = 1
+    log(verbose, f"GitHub search: {search}")
+
+    while True:
+        cmd = ["gh", "api", "graphql", "-f", f"query={GRAPHQL_QUERY}", "-F", f"search={search}"]
+        if after:
+            cmd.extend(["-F", f"after={after}"])
+
+        log(verbose, f"fetching page {page}")
+        try:
+            raw = run_cmd(cmd).stdout
+        except subprocess.CalledProcessError as exc:
+            stderr = exc.stderr.strip()
+            die(f"GitHub API request failed: {stderr}")
+
+        response = json.loads(raw)
+        search_data = response["data"]["search"]
+        nodes = [node for node in search_data["nodes"] if node]
+        prs.extend(nodes)
+        log(verbose, f"page {page}: {len(nodes)} PRs ({len(prs)} total)")
+
+        page_info = search_data["pageInfo"]
+        if not page_info["hasNextPage"]:
+            return prs
+        after = page_info["endCursor"]
+        page += 1
+
+
+def current_repo() -> str | None:
+    try:
+        repo = run_cmd(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).stdout.strip()
+        if repo:
+            return repo
+    except subprocess.CalledProcessError:
+        pass
+
+    try:
+        remote = run_cmd(["git", "config", "--get", "remote.origin.url"]).stdout.strip()
+    except subprocess.CalledProcessError:
+        return None
+
+    match = re.search(r"github\.com[:/]([^/]+)/([^/.]+)(?:\.git)?$", remote)
+    if not match:
+        return None
+    return f"{match.group(1)}/{match.group(2)}"
+
+
+def current_branch() -> str | None:
+    try:
+        branch = run_cmd(["git", "branch", "--show-current"]).stdout.strip()
+    except subprocess.CalledProcessError:
+        return None
+    return branch or None
+
+
+def cache_prs(username: str, prs: list[dict[str, Any]]) -> str:
+    fd, path = tempfile.mkstemp(prefix="pr-", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump({"username": username, "fetched_at": time.time(), "prs": prs}, f)
+    return path
+
+
+def load_cache(path: str) -> tuple[str, list[dict[str, Any]]]:
+    with open(path) as f:
+        data = json.load(f)
+    return data.get("username", ""), data.get("prs", [])
+
+
+def login_of(actor: dict[str, Any] | None) -> str:
+    if not actor:
+        return ""
+    return (actor.get("login") or "").lower()
+
+
+def review_sort_key(review: dict[str, Any]) -> str:
+    return review.get("submittedAt") or ""
+
+
+def is_human_login(login: str) -> bool:
+    login = login.lower()
+    return bool(login) and login not in BOT_REVIEWERS and not login.endswith("[bot]")
+
+
+def latest_review_state(pr: dict[str, Any], logins: set[str]) -> str | None:
+    reviews = pr.get("reviews", {}).get("nodes") or []
+    matching = [r for r in reviews if login_of(r.get("author")) in logins]
+    if not matching:
+        return None
+    matching.sort(key=review_sort_key)
+    return matching[-1].get("state")
+
+
+def review_icon(state: str | None) -> str:
+    if state == "APPROVED":
+        return STATUS_APPROVED
+    if state == "CHANGES_REQUESTED":
+        return STATUS_CHANGES
+    if state == "COMMENTED":
+        return STATUS_COMMENTED
+    return STATUS_PENDING
+
+
+def pr_status(pr: dict[str, Any], username: str) -> str:
+    author = login_of(pr.get("author")) or username.lower()
+    reviews = pr.get("reviews", {}).get("nodes") or []
+    comments = pr.get("comments", {}).get("nodes") or []
+
+    def is_human_non_author(actor: dict[str, Any] | None) -> bool:
+        login = login_of(actor)
+        return login != author and is_human_login(login)
+
+    if any(r.get("state") == "APPROVED" and is_human_non_author(r.get("author")) for r in reviews):
+        return STATUS_APPROVED
+
+    has_human_review = any(
+        r.get("state") in {"COMMENTED", "CHANGES_REQUESTED"} and is_human_non_author(r.get("author"))
+        for r in reviews
+    )
+    has_human_comment = any(is_human_non_author(c.get("author")) for c in comments)
+    if has_human_review or has_human_comment:
+        return STATUS_COMMENTED
+
+    return STATUS_PENDING
+
+
+def parse_time(value: str | None) -> datetime:
+    if not value:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def age(value: str | None) -> str:
+    dt = parse_time(value)
+    if dt == datetime.min.replace(tzinfo=timezone.utc):
+        return "unknown"
+    delta = datetime.now(timezone.utc) - dt
+    seconds = int(delta.total_seconds())
+    if seconds < 60:
+        return "now"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours}h"
+    days = hours // 24
+    return f"{days}d"
+
+
+def truncate(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
+
+
+def repo_of(pr: dict[str, Any]) -> str:
+    return pr.get("repository", {}).get("nameWithOwner") or ""
+
+
+def filter_prs(prs: list[dict[str, Any]], mode: str, repo: str | None, branch: str | None) -> list[dict[str, Any]]:
+    if mode == "all":
+        return prs
+
+    if not repo:
+        return []
+
+    repo_prs = [pr for pr in prs if repo_of(pr).lower() == repo.lower()]
+    if mode == "repo":
+        return repo_prs
+
+    if not branch:
+        return []
+
+    if mode == "branch":
+        return [pr for pr in repo_prs if pr.get("headRefName") == branch]
+
+    if mode == "stack":
+        return stack_prs(repo_prs, branch)
+
+    raise ValueError(f"unknown mode: {mode}")
+
+
+def stack_prs(repo_prs: list[dict[str, Any]], branch: str) -> list[dict[str, Any]]:
+    by_head = prs_by_head(repo_prs)
+    anchor = stack_anchor_branch(repo_prs, branch)
+    if not anchor:
+        return []
+
+    stack: list[dict[str, Any]] = []
+    seen_heads: set[str] = set()
+    current = anchor
+
+    while current in by_head and current not in seen_heads:
+        seen_heads.add(current)
+        pr = by_head[current]
+        stack.append(pr)
+        current = pr.get("baseRefName") or ""
+
+    stack.reverse()
+    return stack
+
+
+def prs_by_head(repo_prs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    by_head: dict[str, dict[str, Any]] = {}
+    for pr in repo_prs:
+        head = pr.get("headRefName")
+        if head:
+            by_head[head] = pr
+    return by_head
+
+
+def stack_anchor_branch(repo_prs: list[dict[str, Any]], branch: str) -> str | None:
+    by_head = prs_by_head(repo_prs)
+    if branch in by_head:
+        return branch
+
+    # If the checked-out branch does not have a PR yet, anchor the stack at the
+    # nearest open PR head that is an ancestor of HEAD. This handles local WIP
+    # branches stacked on top of an existing PR branch.
+    nearest_branch: str | None = None
+    nearest_distance: int | None = None
+    for head in by_head:
+        ref = git_ref_for_branch(head)
+        if not ref or not git_is_ancestor(ref, "HEAD"):
+            continue
+
+        distance = git_rev_count(f"{ref}..HEAD")
+        if distance is None:
+            continue
+
+        if nearest_distance is None or distance < nearest_distance:
+            nearest_branch = head
+            nearest_distance = distance
+
+    return nearest_branch
+
+
+def git_ref_for_branch(branch: str) -> str | None:
+    for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"):
+        result = run_cmd(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], check=False)
+        if result.returncode == 0:
+            return ref
+    return None
+
+
+def git_is_ancestor(ancestor: str, descendant: str) -> bool:
+    result = run_cmd(["git", "merge-base", "--is-ancestor", ancestor, descendant], check=False)
+    return result.returncode == 0
+
+
+def git_rev_count(rev_range: str) -> int | None:
+    result = run_cmd(["git", "rev-list", "--count", rev_range], check=False)
+    if result.returncode != 0:
+        return None
+    try:
+        return int(result.stdout.strip())
+    except ValueError:
+        return None
+
+
+def sorted_prs(prs: list[dict[str, Any]], mode: str, username: str) -> list[dict[str, Any]]:
+    return sorted(prs, key=lambda pr: parse_time(pr.get("createdAt")))
+
+
+def render(mode: str, cache: str, repo: str | None, branch: str | None) -> str:
+    username, prs = load_cache(cache)
+    filtered = sorted_prs(filter_prs(prs, mode, repo, branch), mode, username)
+
+    if not filtered:
+        return ""
+
+    keys = [f"{repo_of(pr)}#{pr['number']}" for pr in filtered]
+    max_key = min(max(len(key) for key in keys), 42)
+
+    lines = []
+    for pr, key in zip(filtered, keys):
+        status = pr_status(pr, username)
+        sentry = review_icon(latest_review_state(pr, SENTRY_REVIEWERS))
+        cursor = review_icon(latest_review_state(pr, CURSOR_REVIEWERS))
+        draft = " DRAFT" if pr.get("isDraft") else ""
+        title = truncate(pr.get("title") or "", 72)
+        display_key = truncate(key, max_key)
+        display = (
+            f"{status} {display_key:<{max_key}}  "
+            f"sentry:{sentry} cursor:{cursor}  "
+            f"{title:<72}  {age(pr.get('updatedAt')):>4}{draft}"
+        )
+        lines.append(f"{display}\t{pr['url']}")
+
+    return "\n".join(lines) + "\n"
+
+
+def header(mode: str, repo: str | None, branch: str | None) -> str:
+    if mode == "repo":
+        scope = f"repo {repo}" if repo else "repo unavailable outside a GitHub git repo"
+    elif mode == "branch":
+        scope = f"branch {repo}@{branch}" if repo and branch else "branch unavailable outside a checked-out GitHub branch"
+    elif mode == "stack":
+        scope = f"stack for {repo}@{branch}" if repo and branch else "stack unavailable outside a checked-out GitHub branch"
+    else:
+        scope = "all open PRs authored by you"
+
+    return (
+        f"{scope} | {STATUS_PENDING} pending {STATUS_COMMENTED} commented {STATUS_APPROVED} approved | "
+        "Ctrl-A all · Ctrl-R repo · Ctrl-B branch · Ctrl-S stack · Enter open · Esc close"
+    )
+
+
+def render_command(script: str, mode: str, cache: str, repo: str | None, branch: str | None) -> str:
+    parts = [script, "--render", mode, "--cache", cache]
+    if repo:
+        parts.extend(["--repo-name", repo])
+    if branch:
+        parts.extend(["--branch-name", branch])
+    return " ".join(shlex.quote(part) for part in parts)
+
+
+def fzf_pick(initial_mode: str, cache: str, repo: str | None, branch: str | None, verbose: bool = False) -> str | None:
+    script = os.path.realpath(sys.argv[0])
+
+    def bind(key: str, mode: str) -> str:
+        return "+".join(
+            [
+                f"{key}:reload({render_command(script, mode, cache, repo, branch)})",
+                f"change-prompt(pr:{mode}> )",
+                f"change-header({header(mode, repo, branch)})",
+            ]
+        )
+
+    args = [
+        "fzf",
+        "--ansi",
+        "--delimiter=\t",
+        "--with-nth=1",
+        "--prompt",
+        f"pr:{initial_mode}> ",
+        "--header",
+        header(initial_mode, repo, branch),
+        "--bind",
+        bind("ctrl-a", "all"),
+        "--bind",
+        bind("ctrl-r", "repo"),
+        "--bind",
+        bind("ctrl-b", "branch"),
+        "--bind",
+        bind("ctrl-s", "stack"),
+        "--bind",
+        f"enter:execute-silent({shlex.quote(script)} --open-url {{2}})",
+    ]
+
+    initial_input = render(initial_mode, cache, repo, branch)
+    initial_rows = 0 if not initial_input else len(initial_input.splitlines())
+    log(verbose, f"starting fzf in {initial_mode} mode with {initial_rows} rows")
+    if initial_rows == 0:
+        log(verbose, "initial mode has no rows; use Ctrl-A/Ctrl-R/Ctrl-B/Ctrl-S in fzf to switch scopes")
+    try:
+        result = subprocess.run(args, input=initial_input, text=True, capture_output=True)
+    except FileNotFoundError:
+        die("required command not found: fzf")
+
+    log(verbose, f"fzf exited with status {result.returncode}")
+    if result.stderr.strip():
+        log(verbose, f"fzf stderr: {result.stderr.strip()}")
+
+    if result.returncode not in (0, 130):
+        return None
+
+    selected = result.stdout.strip("\n")
+    if not selected:
+        log(verbose, "no PR selected")
+        return None
+    fields = selected.split("\t")
+    if len(fields) < 2 or not fields[1]:
+        return None
+    return fields[1]
+
+
+def open_url(url: str) -> None:
+    if not url:
+        return
+    webbrowser.open(url)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Pick and open your open GitHub PRs.")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--repo", action="store_true", help="show PRs in the current GitHub repo")
+    scope.add_argument("--branch", action="store_true", help="show the PR for the current branch")
+    scope.add_argument("--stack", action="store_true", help="show the current branch PR stack")
+
+    parser.add_argument("-v", "--verbose", action="store_true", help="print diagnostic logs to stderr")
+    parser.add_argument("--render", choices=["all", "repo", "branch", "stack"], help=argparse.SUPPRESS)
+    parser.add_argument("--cache", help=argparse.SUPPRESS)
+    parser.add_argument("--repo-name", help=argparse.SUPPRESS)
+    parser.add_argument("--branch-name", help=argparse.SUPPRESS)
+    parser.add_argument("--open-url", help=argparse.SUPPRESS)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    if args.open_url:
+        open_url(args.open_url)
+        return
+
+    if args.render:
+        if not args.cache:
+            die("--render requires --cache")
+        print(render(args.render, args.cache, args.repo_name, args.branch_name), end="")
+        return
+
+    require_tool("gh")
+    require_tool("fzf")
+
+    log(args.verbose, f"cwd: {os.getcwd()}")
+    log(args.verbose, f"gh: {shutil_which('gh')}")
+    log(args.verbose, f"fzf: {shutil_which('fzf')}")
+
+    mode = "all"
+    if args.repo:
+        mode = "repo"
+    elif args.branch:
+        mode = "branch"
+    elif args.stack:
+        mode = "stack"
+
+    log(args.verbose, f"mode: {mode}")
+    repo = current_repo()
+    branch = current_branch()
+    log(args.verbose, f"current repo: {repo or '<none>'}")
+    log(args.verbose, f"current branch: {branch or '<none>'}")
+
+    username = github_username()
+    log(args.verbose, f"GitHub user: {username}")
+    prs = fetch_open_prs(username, args.verbose)
+    log(args.verbose, f"open authored PRs: {len(prs)}")
+    if repo:
+        repo_count = len(filter_prs(prs, "repo", repo, branch))
+        branch_count = len(filter_prs(prs, "branch", repo, branch)) if branch else 0
+        repo_prs = filter_prs(prs, "repo", repo, branch)
+        stack_anchor = stack_anchor_branch(repo_prs, branch) if branch else None
+        stack_count = len(stack_prs(repo_prs, branch)) if branch else 0
+        log(args.verbose, f"current repo PRs: {repo_count}")
+        log(args.verbose, f"current branch PRs: {branch_count}")
+        log(args.verbose, f"current stack anchor: {stack_anchor or '<none>'}")
+        log(args.verbose, f"current stack PRs: {stack_count}")
+
+    cache = cache_prs(username, prs)
+    log(args.verbose, f"cache: {cache}")
+
+    try:
+        selected_url = fzf_pick(mode, cache, repo, branch, args.verbose)
+        if selected_url:
+            open_url(selected_url)
+    finally:
+        try:
+            os.remove(cache)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()
