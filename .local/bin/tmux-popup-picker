@@ -7,6 +7,10 @@ PANE_PATH="$(tmux display-message -p '#{pane_current_path}' 2>/dev/null || pwd)"
 WINDOW_NAME="$(tmux display-message -p '#{window_name}' 2>/dev/null || true)"
 
 items=(
+  "List Stack PRs|display-popup -E -w 90% -h 90% -d '$PANE_PATH' '~/.local/bin/mypr --stack --verbose'"
+  "List Repo PRs|display-popup -E -w 90% -h 90% -d '$PANE_PATH' '~/.local/bin/mypr --repo --verbose'"
+  "List Branch PR|display-popup -E -w 90% -h 90% -d '$PANE_PATH' '~/.local/bin/mypr --branch --verbose'"
+  "List All PRs|display-popup -E -w 90% -h 90% -d '$PANE_PATH' '~/.local/bin/mypr --verbose'"
   "CI Checks|display-popup -E -w 80% -h 80% -d '$PANE_PATH' '~/.local/bin/gh-checks-fzf'"
   "Claude Sessions|display-popup -E -w 80% -h 60% '~/.local/bin/claude-sessions'"
   "Todo Capture|display-popup -E -w 80% -h 60% '~/.local/bin/todo-capture $WINDOW_NAME'"
