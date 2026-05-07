@@ -503,6 +503,7 @@ def parse_args() -> argparse.Namespace:
     scope.add_argument("--branch", action="store_true", help="show the PR for the current branch")
     scope.add_argument("--stack", action="store_true", help="show the current branch PR stack")
 
+    parser.add_argument("--user", help="GitHub username whose open PRs to fetch (defaults to the authenticated gh user)")
     parser.add_argument("-v", "--verbose", action="store_true", help="print diagnostic logs to stderr")
     parser.add_argument("--render", choices=["all", "repo", "branch", "stack"], help=argparse.SUPPRESS)
     parser.add_argument("--cache", help=argparse.SUPPRESS)
@@ -546,8 +547,10 @@ def main() -> None:
     log(args.verbose, f"current repo: {repo or '<none>'}")
     log(args.verbose, f"current branch: {branch or '<none>'}")
 
-    username = github_username()
-    log(args.verbose, f"GitHub user: {username}")
+    auth_username = github_username()
+    username = args.user or auth_username
+    log(args.verbose, f"GitHub auth user: {auth_username}")
+    log(args.verbose, f"fetching PRs for user: {username}")
     prs = fetch_open_prs(username, args.verbose)
     log(args.verbose, f"open authored PRs: {len(prs)}")
     if repo:
