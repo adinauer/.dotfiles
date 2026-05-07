@@ -580,6 +580,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
   let activeTeamPreview: ResolvedTeam | null = null;
   let pendingMaxTimeMinutes: number | undefined;
   let pendingMaxBudgetUsd: number | undefined;
+  let pendingMeetingDoneLabel: string | undefined;
 
   const loadEffectiveConfig = async (): Promise<Config> => {
     const cfg = await loadConfig();
@@ -1456,6 +1457,19 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
     }
   });
 
+  pi.on("agent_end", async (_event, ctx) => {
+    if (!pendingMeetingDoneLabel) return;
+
+    const label = pendingMeetingDoneLabel;
+    pendingMeetingDoneLabel = undefined;
+
+    const leaf = ctx.sessionManager.getLeafEntry();
+    if (!leaf) return;
+
+    pi.setLabel(leaf.id, label);
+    ctx.ui.notify(`Checkpoint saved: ${label}`, "info");
+  });
+
   pi.on("tool_call", async (event) => {
     if (!state || state.ended) return;
     if (event.toolName !== "converse" && event.toolName !== "end_deliberation") return;
@@ -2276,6 +2290,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         end_reason: reason,
       });
       await emitBus("completed", { end_reason: reason });
+      pendingMeetingDoneLabel = `meeting done ${state.sessionId}`;
 
       for (const m of allParticipantConfigs(state.team)) {
         state.runtime[m.id].status = "done";
