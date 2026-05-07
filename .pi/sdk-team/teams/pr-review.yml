@@ -24,7 +24,7 @@ members:
 
   - id: guardian
     name: "Guardian"
-    model: anthropic/claude-opus-4-7
+    model: anthropic/claude-opus-4-6
     thinking: medium
     color: "#EF4444"
     temperament: "Skeptical and longevity-focused"
@@ -57,7 +57,7 @@ members:
 
   - id: competition
     name: "Competition"
-    model: anthropic/claude-opus-4-7
+    model: anthropic/claude-opus-4-6
     thinking: medium
     color: "#D946EF"
     temperament: "Research-driven and competitive-aware"

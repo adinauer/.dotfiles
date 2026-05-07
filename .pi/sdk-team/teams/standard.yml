@@ -128,7 +128,7 @@ members:
 
   - id: customer
     name: "Customer"
-    model: anthropic/claude-opus-4-7
+    model: anthropic/claude-opus-4-6
     thinking: medium
     color: "#06B6D4"
     temperament: "Empathetic and upgrade-aware"
