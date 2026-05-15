@@ -127,7 +127,7 @@ async function launchWorkerPane(pi: ExtensionAPI, worktreePath: string): Promise
     "1. make one targeted SDK optimization change from the baseline state",
     "2. call run_experiment",
     "3. call log_experiment with keep, discard, or crash",
-    "4. repeat until log_experiment says the batch is complete",
+    "4. repeat until log_experiment says to stop; if it extends the batch, keep going",
     "Focus on new optimization ideas that have not already been tried in referenced previous runs.",
     "The extension maintains autoresearch-report.html automatically; do not hand-write the HTML report.",
     "When the batch is complete, update autoresearch.md, write autoresearch.ideas.md, summarize findings, and stop.",
@@ -449,6 +449,7 @@ Reduce JVM/core Sentry Java SDK allocation and GC overhead for the mixed workloa
 - Baseline SHA: \`${config.baselineSha}\`
 - Worktree: \`${config.worktreePath}\`
 - Batch limit: ${config.batchLimit}
+- Batch size: ${config.batchSize ?? config.batchLimit}
 - Samples: ${config.samples}
 - Warmups: ${config.warmups}
 - CPU/wall guardrail: ${(config.cpuWallRegressionThreshold * 100).toFixed(1)}%
@@ -652,6 +653,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         branchName,
         createdAt: new Date().toISOString(),
         batchLimit,
+        batchSize: batchLimit,
         samples,
         warmups,
         cpuWallRegressionThreshold,
@@ -802,7 +804,33 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
 
       await resetToCommit(pi, root, config.baselineSha, signal);
 
-      const batchComplete = experimentNumber >= config.batchLimit;
+      let batchComplete = experimentNumber >= config.batchLimit;
+      let batchExtended = false;
+      let addedBatchSize = 0;
+      if (batchComplete && (ctx as any).hasUI !== false) {
+        const defaultBatchSize = Math.max(1, Math.floor(config.batchSize ?? config.batchLimit));
+        const choice = await ctx.ui.select("Autoresearch batch complete. Continue with another batch?", [
+          "No — stop and summarize",
+          `Yes — add another ${defaultBatchSize} attempts`,
+          "Yes — choose batch size",
+        ]);
+
+        if (choice?.startsWith("Yes")) {
+          if (choice.includes("choose")) {
+            const input = await ctx.ui.input("How many more attempts?", String(defaultBatchSize));
+            const parsed = Number(input);
+            addedBatchSize = Number.isFinite(parsed) ? Math.max(1, Math.floor(parsed)) : defaultBatchSize;
+          } else {
+            addedBatchSize = defaultBatchSize;
+          }
+          config.batchSize = addedBatchSize;
+          config.batchLimit += addedBatchSize;
+          await writeJson(paths.config, config);
+          batchComplete = false;
+          batchExtended = true;
+        }
+      }
+
       const record: ExperimentRecord = {
         type: "experiment",
         timestamp: new Date().toISOString(),
@@ -835,7 +863,9 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       if (reportPath) lines.push(`Report updated: ${reportPath}`);
       if (reportError) lines.push(`Report update failed: ${reportError}`);
       lines.push(`Reset SDK code to baseline ${config.baselineSha.slice(0, 12)}. Next attempt starts from baseline, not the previous candidate.`);
-      if (batchComplete) {
+      if (batchExtended) {
+        lines.push(`Batch extended by ${addedBatchSize} attempts. Continue experimenting until ${config.batchLimit} total attempts.`);
+      } else if (batchComplete) {
         lines.push("Batch complete. Stop experimenting now: update autoresearch.md, write autoresearch.ideas.md, and summarize findings.");
       }
 

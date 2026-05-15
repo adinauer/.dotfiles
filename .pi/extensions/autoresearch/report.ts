@@ -58,9 +58,14 @@ function statusClass(status: string): string {
   return status;
 }
 
-function metricDelta(record: ExperimentRecord | undefined, key: keyof ExperimentRecord["comparison"]): string {
-  const value = record?.comparison[key];
-  return typeof value === "number" || value === null ? formatDelta(value) : "—";
+function pct(candidate: number, baseline: number): number | null {
+  if (!Number.isFinite(candidate) || !Number.isFinite(baseline) || baseline === 0) return null;
+  return ((candidate - baseline) / baseline) * 100;
+}
+
+function baselineDelta(attempt: ReportAttempt, baseline: BenchmarkResult, metric: keyof BenchmarkResult["metrics"]): string {
+  if (!attempt.record) return "reference";
+  return formatDelta(pct(attempt.result.metrics[metric], baseline.metrics[metric]));
 }
 
 function patchLineTable(diff: string): string {
@@ -146,7 +151,7 @@ async function readExperimentRecords(logPath: string): Promise<ExperimentRecord[
   return records;
 }
 
-function renderAttempt(attempt: ReportAttempt): string {
+function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult): string {
   const record = attempt.record;
   const result = attempt.result;
   const comparison = record?.comparison;
@@ -167,10 +172,10 @@ function renderAttempt(attempt: ReportAttempt): string {
       </header>
 
       <div class="metrics">
-        <div><span>Allocation</span><strong>${formatBytes(result.metrics.allocatedBytes)}</strong><em>${metricDelta(record, "allocationDeltaPct")}</em></div>
-        <div><span>CPU median</span><strong>${formatMs(result.metrics.cpuTimeMs)}</strong><em>${metricDelta(record, "cpuDeltaPct")}</em></div>
-        <div><span>Wall median</span><strong>${formatMs(result.metrics.wallTimeMs)}</strong><em>${metricDelta(record, "wallDeltaPct")}</em></div>
-        <div><span>GC</span><strong>${result.metrics.gcCount} / ${result.metrics.gcTimeMs.toFixed(1)}ms</strong><em>count ${metricDelta(record, "gcCountDeltaPct")}, time ${metricDelta(record, "gcTimeDeltaPct")}</em></div>
+        <div><span>Allocation</span><strong>${formatBytes(result.metrics.allocatedBytes)}</strong><em>${baselineDelta(attempt, baseline, "allocatedBytes")} vs baseline</em></div>
+        <div><span>CPU median</span><strong>${formatMs(result.metrics.cpuTimeMs)}</strong><em>${baselineDelta(attempt, baseline, "cpuTimeMs")} vs baseline</em></div>
+        <div><span>Wall median</span><strong>${formatMs(result.metrics.wallTimeMs)}</strong><em>${baselineDelta(attempt, baseline, "wallTimeMs")} vs baseline</em></div>
+        <div><span>GC</span><strong>${result.metrics.gcCount} / ${result.metrics.gcTimeMs.toFixed(1)}ms</strong><em>count ${baselineDelta(attempt, baseline, "gcCount")}, time ${baselineDelta(attempt, baseline, "gcTimeMs")} vs baseline</em></div>
       </div>
 
       <div class="explain-grid">
@@ -221,8 +226,8 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
   }
 
   const nav = attempts.map((attempt) => {
-    const delta = attempt.record ? metricDelta(attempt.record, "allocationDeltaPct") : "reference";
-    return `<a class="nav-row ${attempt.statusClass}" href="#${attempt.id.toLowerCase()}"><span>${escapeHtml(attempt.id)}</span><strong>${escapeHtml(attempt.title)}</strong><em>${escapeHtml(attempt.status)} · ${escapeHtml(delta)}</em></a>`;
+    const delta = baselineDelta(attempt, baseline, "allocatedBytes");
+    return `<a class="nav-row ${attempt.statusClass}" href="#${attempt.id.toLowerCase()}"><span>${escapeHtml(attempt.id)}</span><strong>${escapeHtml(attempt.title)}</strong><em>${escapeHtml(attempt.status)} · ${escapeHtml(delta)} vs baseline</em></a>`;
   }).join("\n");
 
   const referencedAttempts = (config.referenceRuns ?? []).flatMap((run) => run.attempts.map((attempt) => ({ run, attempt })));
@@ -303,7 +308,7 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
       <section class="hero" id="top">
         <div class="eyebrow">Sentry Java SDK overhead experiments</div>
         <h2>Per-change results with measured outcome and patch context</h2>
-        <p class="lead">This report is generated automatically from <code>autoresearch.jsonl</code>. Patch blocks use expanded unified diffs with per-line old/new line numbers so changes are easier to locate and review. Candidate attempt numbers continue after referenced prior runs.</p>
+        <p class="lead">This report is generated automatically from <code>autoresearch.jsonl</code>. All percentages in this report are relative to the original baseline, so attempts are directly comparable. Patch blocks use expanded unified diffs with per-line old/new line numbers so changes are easier to locate and review. Candidate attempt numbers continue after referenced prior runs.</p>
         <div class="quick-stats">
           <div><span>Baseline</span><strong>${formatBytes(baseline.metrics.allocatedBytes)}</strong><em>${formatMs(baseline.metrics.cpuTimeMs)} CPU · ${formatMs(baseline.metrics.wallTimeMs)} wall</em></div>
           <div><span>Current best</span><strong>${escapeHtml(bestSummary)}</strong></div>
@@ -311,7 +316,7 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
         </div>
       </section>
       ${referencedHtml}
-      ${attempts.map(renderAttempt).join("\n")}
+      ${attempts.map((attempt) => renderAttempt(attempt, baseline)).join("\n")}
     </main>
   </div>
 </body>

@@ -33,6 +33,7 @@ export interface RunConfig {
   branchName: string;
   createdAt: string;
   batchLimit: number;
+  batchSize?: number;
   samples: number;
   warmups: number;
   cpuWallRegressionThreshold: number;
