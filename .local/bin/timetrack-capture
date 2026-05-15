@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TIMETRACK_DIR="$HOME/dev/timetrack"
+TODAY="$(date '+%Y-%m-%d')"
+CURRENT_FILE="$TIMETRACK_DIR/$(date '+%Y-%m').csv"
+EXPECTED_DAILY_MINUTES=$((7 * 60 + 42))
+
+usage() {
+  echo "Usage: timetrack-capture [--begin|--end|--statusline|--balance|--today]"
+}
+
+normalize_time() {
+  local input="$1"
+  local hour minute
+
+  if [[ "$input" =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
+    hour="${BASH_REMATCH[1]}"
+    minute="${BASH_REMATCH[2]}"
+  elif [[ "$input" =~ ^([0-9]{4})$ ]]; then
+    hour="${input:0:2}"
+    minute="${input:2:2}"
+  else
+    return 1
+  fi
+
+  hour=$((10#$hour))
+  minute=$((10#$minute))
+
+  if (( hour > 23 || minute > 59 )); then
+    return 1
+  fi
+
+  printf '%02d:%02d\n' "$hour" "$minute"
+}
+
+trim() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+latest_status_today() {
+  if [[ ! -f "$CURRENT_FILE" ]]; then
+    return
+  fi
+
+  awk -F',' -v today="$TODAY" '
+    $1 == today { status=$3 }
+    END {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", status)
+      print status
+    }
+  ' "$CURRENT_FILE"
+}
+
+determine_status() {
+  if [[ "$(latest_status_today)" == "BEGIN" ]]; then
+    echo "END"
+  else
+    echo "BEGIN"
+  fi
+}
+
+time_to_minutes() {
+  local time="$1"
+  if [[ ! "$time" =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
+    return 1
+  fi
+
+  local hour minute
+  hour=$((10#${BASH_REMATCH[1]}))
+  minute=$((10#${BASH_REMATCH[2]}))
+
+  if (( hour > 23 || minute > 59 )); then
+    return 1
+  fi
+
+  echo $((hour * 60 + minute))
+}
+
+worked_minutes_today() {
+  local total=0
+  local begin_minutes=""
+  local entry_date entry_time entry_status entry_minutes now_minutes
+
+  if [[ -f "$CURRENT_FILE" ]]; then
+    while IFS=, read -r entry_date entry_time entry_status _; do
+      entry_date=$(trim "${entry_date:-}")
+      [[ "$entry_date" == "$TODAY" ]] || continue
+
+      entry_time=$(trim "${entry_time:-}")
+      entry_status=$(trim "${entry_status:-}")
+      if ! entry_minutes=$(time_to_minutes "$entry_time"); then
+        continue
+      fi
+
+      case "$entry_status" in
+        BEGIN)
+          begin_minutes="$entry_minutes"
+          ;;
+        END)
+          if [[ -n "$begin_minutes" ]] && (( entry_minutes >= begin_minutes )); then
+            total=$((total + entry_minutes - begin_minutes))
+            begin_minutes=""
+          fi
+          ;;
+      esac
+    done < "$CURRENT_FILE"
+  fi
+
+  if [[ -n "$begin_minutes" ]]; then
+    now_minutes=$(time_to_minutes "$(date '+%H:%M')")
+    if (( now_minutes >= begin_minutes )); then
+      total=$((total + now_minutes - begin_minutes))
+    fi
+  fi
+
+  echo "$total"
+}
+
+format_duration() {
+  local minutes="$1"
+  printf '%dh%02dm\n' $((minutes / 60)) $((minutes % 60))
+}
+
+format_signed_duration() {
+  local minutes="$1"
+  local sign="+"
+
+  if (( minutes < 0 )); then
+    sign="-"
+    minutes=$((-minutes))
+  fi
+
+  printf '%s%s\n' "$sign" "$(format_duration "$minutes")"
+}
+
+calculate_balance() {
+  if [[ ! -f "$CURRENT_FILE" ]]; then
+    echo "0 0 0"
+    return
+  fi
+
+  awk -F',' -v today="$TODAY" -v now="$(date '+%H:%M')" -v expected="$EXPECTED_DAILY_MINUTES" '
+    function trim(value) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      return value
+    }
+
+    function time_to_minutes(value, parts, hour, minute) {
+      value = trim(value)
+      if (value !~ /^[0-9]?[0-9]:[0-9][0-9]$/) {
+        return -1
+      }
+
+      split(value, parts, ":")
+      hour = parts[1] + 0
+      minute = parts[2] + 0
+      if (hour > 23 || minute > 59) {
+        return -1
+      }
+
+      return hour * 60 + minute
+    }
+
+    {
+      entry_date = trim($1)
+      entry_time = trim($2)
+      entry_status = trim($3)
+
+      if (entry_date == "") {
+        next
+      }
+
+      days[entry_date] = 1
+      entry_minutes = time_to_minutes(entry_time)
+      if (entry_minutes < 0) {
+        next
+      }
+
+      if (entry_status == "BEGIN") {
+        begin_minutes[entry_date] = entry_minutes
+      } else if (entry_status == "END" && entry_date in begin_minutes && entry_minutes >= begin_minutes[entry_date]) {
+        worked += entry_minutes - begin_minutes[entry_date]
+        delete begin_minutes[entry_date]
+      }
+    }
+
+    END {
+      for (entry_date in days) {
+        day_count++
+      }
+
+      now_minutes = time_to_minutes(now)
+      if (today in begin_minutes && now_minutes >= begin_minutes[today]) {
+        worked += now_minutes - begin_minutes[today]
+      }
+
+      required = day_count * expected
+      print worked + 0, required, day_count + 0
+    }
+  ' "$CURRENT_FILE"
+}
+
+print_balance() {
+  local worked required day_count balance
+  read -r worked required day_count < <(calculate_balance)
+  balance=$((worked - required))
+
+  printf 'Worked: %s / Expected: %s (%s over %d days)\n' \
+    "$(format_duration "$worked")" \
+    "$(format_duration "$required")" \
+    "$(format_signed_duration "$balance")" \
+    "$day_count"
+}
+
+print_today() {
+  if [[ ! -f "$CURRENT_FILE" ]]; then
+    return
+  fi
+
+  awk -F',' -v today="$TODAY" '$1 == today' "$CURRENT_FILE"
+}
+
+print_statusline() {
+  local next_status emoji
+  next_status=$(determine_status)
+
+  if [[ "$next_status" == "END" ]]; then
+    emoji="💼"
+  else
+    emoji="💤"
+  fi
+
+  printf '%s %s\n' "$emoji" "$(format_duration "$(worked_minutes_today)")"
+}
+
+status=""
+statusline=false
+balance=false
+today=false
+while (($#)); do
+  case "$1" in
+    --begin)
+      [[ -z "$status" && "$statusline" == false && "$balance" == false && "$today" == false ]] || { usage >&2; exit 1; }
+      status="BEGIN"
+      ;;
+    --end)
+      [[ -z "$status" && "$statusline" == false && "$balance" == false && "$today" == false ]] || { usage >&2; exit 1; }
+      status="END"
+      ;;
+    --statusline)
+      [[ -z "$status" && "$statusline" == false && "$balance" == false && "$today" == false ]] || { usage >&2; exit 1; }
+      statusline=true
+      ;;
+    --balance)
+      [[ -z "$status" && "$statusline" == false && "$balance" == false && "$today" == false ]] || { usage >&2; exit 1; }
+      balance=true
+      ;;
+    --today)
+      [[ -z "$status" && "$statusline" == false && "$balance" == false && "$today" == false ]] || { usage >&2; exit 1; }
+      today=true
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+if [[ "$statusline" == true ]]; then
+  print_statusline
+  exit 0
+fi
+
+if [[ "$balance" == true ]]; then
+  print_balance
+  exit 0
+fi
+
+if [[ "$today" == true ]]; then
+  print_today
+  exit 0
+fi
+
+status="${status:-$(determine_status)}"
+
+TMPFILE=$(mktemp /tmp/timetrack-capture.XXXXXX)
+trap 'rm -f "$TMPFILE"' EXIT
+
+printf '%s\n' "$(date '+%H:%M')" > "$TMPFILE"
+nvim "$TMPFILE"
+
+input=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$TMPFILE" | awk 'NF { print; exit }')
+
+if [[ -z "$input" ]]; then
+  echo "Aborted: empty time."
+  exit 0
+fi
+
+if ! normalized_time=$(normalize_time "$input"); then
+  echo "Invalid time: $input"
+  echo "Expected one of: 0745, 07:45, 7:45, 1910, 19:10"
+  read -r -p "Press Enter to close."
+  exit 1
+fi
+
+mkdir -p "$TIMETRACK_DIR"
+printf '%s,%s,%s\n' "$TODAY" "$normalized_time" "$status" >> "$CURRENT_FILE"
+
+echo "Saved: $TODAY,$normalized_time,$status"
+echo "File: $CURRENT_FILE"

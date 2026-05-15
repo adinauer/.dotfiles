@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+~/.local/bin/timetrack-capture --today || true
+
+echo
+read -r -p "Press Enter to close." _ </dev/tty || true
