@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_PATH="${PIE_CONFIG_PATH:-${HOP_CONFIG_PATH:-$HOME/.hop.conf}}"
+PI_BIN="pi"
+SDK_TEAM_EXTENSION="$HOME/.pi/extensions/sdk-team/index.ts"
+RESEARCH_EXTENSION="$HOME/.pi/extensions/research-mode"
+AUTORESEARCH_EXTENSION="$HOME/.pi/extensions/autoresearch/index.ts"
+BRAVE_API_KEY_VALUE="${BRAVE_API_KEY:-}"
+
+trim() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+strip_wrapping_quotes() {
+  local value="$1"
+  if [[ "$value" == \"*\" && "$value" == *\" ]]; then
+    value="${value:1:${#value}-2}"
+  elif [[ "$value" == \'*\' && "$value" == *\' ]]; then
+    value="${value:1:${#value}-2}"
+  fi
+  printf '%s' "$value"
+}
+
+expand_home() {
+  local value="$1"
+  if [[ "$value" == "~" ]]; then
+    printf '%s' "$HOME"
+  elif [[ "$value" == "~/"* ]]; then
+    printf '%s' "$HOME/${value:2}"
+  else
+    printf '%s' "$value"
+  fi
+}
+
+load_config() {
+  [[ -f "$CONFIG_PATH" ]] || return 0
+
+  local line key value
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" == *=* ]] || continue
+
+    key="$(trim "${line%%=*}")"
+    value="$(trim "${line#*=}")"
+    value="$(strip_wrapping_quotes "$value")"
+
+    case "$key" in
+      brave_api_key) [[ -z "$BRAVE_API_KEY_VALUE" ]] && BRAVE_API_KEY_VALUE="$value" ;;
+      sdk_team_extension) SDK_TEAM_EXTENSION="$(expand_home "$value")" ;;
+      research_extension) RESEARCH_EXTENSION="$(expand_home "$value")" ;;
+      pi_bin) PI_BIN="$value" ;;
+    esac
+  done < "$CONFIG_PATH"
+  return 0
+}
+
+apply_env_overrides() {
+  [[ -n "${HOP_PI_BIN:-}" ]] && PI_BIN="$HOP_PI_BIN"
+  [[ -n "${PIE_PI_BIN:-}" ]] && PI_BIN="$PIE_PI_BIN"
+  [[ -n "${HOP_SDK_TEAM_EXTENSION:-}" ]] && SDK_TEAM_EXTENSION="$HOP_SDK_TEAM_EXTENSION"
+  [[ -n "${PIE_SDK_TEAM_EXTENSION:-}" ]] && SDK_TEAM_EXTENSION="$PIE_SDK_TEAM_EXTENSION"
+  [[ -n "${HOP_RESEARCH_EXTENSION:-}" ]] && RESEARCH_EXTENSION="$HOP_RESEARCH_EXTENSION"
+  [[ -n "${PIE_RESEARCH_EXTENSION:-}" ]] && RESEARCH_EXTENSION="$PIE_RESEARCH_EXTENSION"
+  [[ -n "${BRAVE_API_KEY:-}" ]] && BRAVE_API_KEY_VALUE="$BRAVE_API_KEY"
+  return 0
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Error: missing required command: $1" >&2
+    exit 1
+  }
+}
+
+select_mode() {
+  printf '%s\n' \
+    "pi (stock)" \
+    "SDK Team" \
+    "Research" \
+    "Autoresearch" \
+    | fzf --layout=reverse --height=10 --header="Launch pi:" --no-info --no-sort
+}
+
+load_config
+apply_env_overrides
+
+require_cmd fzf
+require_cmd "$PI_BIN"
+
+mode="$(select_mode)" || {
+  echo "Aborted" >&2
+  exit 1
+}
+
+case "$mode" in
+  "pi (stock)")
+    exec "$PI_BIN" "$@"
+    ;;
+  "SDK Team")
+    exec "$PI_BIN" -e "$SDK_TEAM_EXTENSION" "$@"
+    ;;
+  "Research")
+    [[ -n "$BRAVE_API_KEY_VALUE" ]] || {
+      echo "Error: BRAVE_API_KEY is required for Research" >&2
+      exit 1
+    }
+    exec env "BRAVE_API_KEY=$BRAVE_API_KEY_VALUE" "$PI_BIN" \
+      --no-builtin-tools --no-extensions --no-skills \
+      -e "$RESEARCH_EXTENSION" "$@"
+    ;;
+  "Autoresearch")
+    exec "$PI_BIN" -e "$AUTORESEARCH_EXTENSION" "$@"
+    ;;
+  *)
+    echo "Error: unknown selection: $mode" >&2
+    exit 1
+    ;;
+esac
