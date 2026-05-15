@@ -1,0 +1,273 @@
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+
+export type Decision = "keep" | "discard" | "crash";
+
+export interface ReferenceRunAttempt {
+  attemptNumber: number;
+  decision: Decision;
+  summary: string;
+  allocationDeltaPct: number | null;
+  reasons: string[];
+}
+
+export interface ReferenceRunSummary {
+  runId: string;
+  path: string;
+  attemptNumberOffset: number;
+  experimentCount: number;
+  firstAttemptNumber: number | null;
+  lastAttemptNumber: number | null;
+  bestCommitSha?: string;
+  attempts: ReferenceRunAttempt[];
+}
+
+export interface RunConfig {
+  runId: string;
+  repo: string;
+  baselineRef: string;
+  baselineSha: string;
+  worktreePath: string;
+  branchName: string;
+  createdAt: string;
+  batchLimit: number;
+  samples: number;
+  warmups: number;
+  cpuWallRegressionThreshold: number;
+  attemptNumberOffset: number;
+  referenceRuns?: ReferenceRunSummary[];
+}
+
+export interface BenchmarkSample {
+  allocatedBytes: number;
+  gcCount: number;
+  gcTimeMs: number;
+  cpuTimeMs: number;
+  wallTimeMs: number;
+}
+
+export interface RelaySummary {
+  envelopes: number;
+  itemTypes: Record<string, number>;
+}
+
+export interface BenchmarkResult {
+  ok: boolean;
+  kind: "baseline" | "candidate";
+  runId: string;
+  measuredAt: string;
+  commitSha: string;
+  metrics: BenchmarkSample;
+  samples: BenchmarkSample[];
+  relay: RelaySummary;
+  rawOutput?: string;
+  error?: string;
+}
+
+export interface BestState extends BenchmarkResult {
+  bestCommitSha: string;
+  experimentNumber: number;
+  summary: string;
+}
+
+export interface CandidatePatch {
+  baseCommitSha: string;
+  contextLines: number;
+  diff: string;
+}
+
+export interface CurrentResult extends BenchmarkResult {
+  worktreeDirty: boolean;
+  patch?: CandidatePatch;
+}
+
+export interface ExperimentRecord {
+  type: "experiment";
+  timestamp: string;
+  runId: string;
+  experimentNumber: number;
+  requestedDecision: Decision;
+  effectiveDecision: Decision;
+  summary: string;
+  result: BenchmarkResult;
+  comparison: Comparison;
+  patch?: CandidatePatch;
+  batchComplete: boolean;
+}
+
+export interface Comparison {
+  valid: boolean;
+  improved: boolean;
+  guardrailsPassed: boolean;
+  envelopeEquivalent: boolean;
+  allocationDeltaPct: number | null;
+  gcTimeDeltaPct: number | null;
+  gcCountDeltaPct: number | null;
+  cpuDeltaPct: number | null;
+  wallDeltaPct: number | null;
+  reasons: string[];
+}
+
+export function expandHome(value: string): string {
+  if (value === "~") return os.homedir();
+  if (value.startsWith("~/")) return path.join(os.homedir(), value.slice(2));
+  return value;
+}
+
+export function defaultRunId(now = new Date()): string {
+  const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  return `${stamp.toLowerCase()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function runPaths(root: string) {
+  return {
+    root,
+    stateDir: path.join(root, ".autoresearch"),
+    benchmarkDir: path.join(root, ".autoresearch", "benchmark"),
+    config: path.join(root, ".autoresearch", "config.json"),
+    baseline: path.join(root, ".autoresearch", "baseline.json"),
+    current: path.join(root, ".autoresearch", "current.json"),
+    best: path.join(root, ".autoresearch", "best.json"),
+    log: path.join(root, "autoresearch.jsonl"),
+    readme: path.join(root, "autoresearch.md"),
+    ideas: path.join(root, "autoresearch.ideas.md"),
+    report: path.join(root, "autoresearch-report.html"),
+  };
+}
+
+export async function ensureDir(dir: string): Promise<void> {
+  await fsp.mkdir(dir, { recursive: true });
+}
+
+export async function writeJson(file: string, value: unknown): Promise<void> {
+  await ensureDir(path.dirname(file));
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  await fsp.writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  await fsp.rename(tmp, file);
+}
+
+export async function readJson<T>(file: string): Promise<T> {
+  return JSON.parse(await fsp.readFile(file, "utf8")) as T;
+}
+
+export async function readJsonIfExists<T>(file: string): Promise<T | null> {
+  try {
+    return await readJson<T>(file);
+  } catch (error: any) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+export async function appendJsonl(file: string, value: unknown): Promise<void> {
+  await fsp.appendFile(file, `${JSON.stringify(value)}\n`, "utf8");
+}
+
+export function findRunRoot(cwd: string): string | null {
+  let current = path.resolve(cwd);
+  while (true) {
+    if (fs.existsSync(path.join(current, ".autoresearch", "config.json"))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+export async function loadRun(cwd: string): Promise<{ root: string; config: RunConfig }> {
+  const root = findRunRoot(cwd);
+  if (!root) throw new Error("No autoresearch run found. Start one with /autoresearch start or run from an experiment worktree.");
+  return { root, config: await readJson<RunConfig>(runPaths(root).config) };
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+export function summarizeSamples(samples: BenchmarkSample[]): BenchmarkSample {
+  return {
+    allocatedBytes: median(samples.map((s) => s.allocatedBytes)),
+    gcCount: median(samples.map((s) => s.gcCount)),
+    gcTimeMs: median(samples.map((s) => s.gcTimeMs)),
+    cpuTimeMs: median(samples.map((s) => s.cpuTimeMs)),
+    wallTimeMs: median(samples.map((s) => s.wallTimeMs)),
+  };
+}
+
+function pct(candidate: number, base: number): number | null {
+  if (!Number.isFinite(candidate) || !Number.isFinite(base) || base === 0) return null;
+  return ((candidate - base) / base) * 100;
+}
+
+function sameItemTypes(a: RelaySummary, b: RelaySummary): boolean {
+  const keys = new Set([...Object.keys(a.itemTypes), ...Object.keys(b.itemTypes)]);
+  for (const key of keys) {
+    if ((a.itemTypes[key] ?? 0) !== (b.itemTypes[key] ?? 0)) return false;
+  }
+  return a.envelopes === b.envelopes;
+}
+
+export function compareResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number): Comparison {
+  const reasons: string[] = [];
+  if (!candidate.ok) reasons.push(candidate.error || "candidate did not produce valid metrics");
+
+  const envelopeEquivalent = candidate.ok && sameItemTypes(candidate.relay, baseline.relay);
+  if (!envelopeEquivalent) reasons.push("fake Relay envelope count or item types differ from baseline");
+
+  const cpuDeltaPct = pct(candidate.metrics.cpuTimeMs, best.metrics.cpuTimeMs);
+  const wallDeltaPct = pct(candidate.metrics.wallTimeMs, best.metrics.wallTimeMs);
+  const allocationDeltaPct = pct(candidate.metrics.allocatedBytes, best.metrics.allocatedBytes);
+  const gcTimeDeltaPct = pct(candidate.metrics.gcTimeMs, best.metrics.gcTimeMs);
+  const gcCountDeltaPct = pct(candidate.metrics.gcCount, best.metrics.gcCount);
+
+  const guardrailsPassed =
+    candidate.ok &&
+    (cpuDeltaPct == null || cpuDeltaPct <= threshold * 100) &&
+    (wallDeltaPct == null || wallDeltaPct <= threshold * 100);
+  if (!guardrailsPassed) reasons.push(`CPU or wall time regressed beyond ${(threshold * 100).toFixed(1)}% guardrail`);
+
+  const allocatedBetter = candidate.metrics.allocatedBytes < best.metrics.allocatedBytes;
+  const gcBetter = candidate.metrics.gcCount < best.metrics.gcCount || candidate.metrics.gcTimeMs < best.metrics.gcTimeMs;
+  const allocationEqual = candidate.metrics.allocatedBytes === best.metrics.allocatedBytes;
+  const improved = candidate.ok && envelopeEquivalent && guardrailsPassed && (allocatedBetter || (allocationEqual && gcBetter));
+  if (!improved && candidate.ok) reasons.push("candidate did not improve allocation/GC score over current best");
+
+  return {
+    valid: candidate.ok && envelopeEquivalent,
+    improved,
+    guardrailsPassed,
+    envelopeEquivalent,
+    allocationDeltaPct,
+    gcTimeDeltaPct,
+    gcCountDeltaPct,
+    cpuDeltaPct,
+    wallDeltaPct,
+    reasons,
+  };
+}
+
+export function formatMetricSummary(result: BenchmarkResult): string {
+  if (!result.ok) return `crash: ${result.error ?? "unknown error"}`;
+  const m = result.metrics;
+  return [
+    `alloc=${Math.round(m.allocatedBytes).toLocaleString()}B`,
+    `gc=${m.gcCount} / ${m.gcTimeMs.toFixed(1)}ms`,
+    `cpu=${m.cpuTimeMs.toFixed(1)}ms`,
+    `wall=${m.wallTimeMs.toFixed(1)}ms`,
+    `envelopes=${result.relay.envelopes}`,
+    `items=${Object.entries(result.relay.itemTypes).map(([k, v]) => `${k}:${v}`).join(",") || "none"}`,
+  ].join("  ");
+}
+
+export function formatDelta(value: number | null): string {
+  return value == null ? "n/a" : `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+}
+
+export function truncateText(value: string, max = 12000): string {
+  if (value.length <= max) return value;
+  return `${value.slice(0, max)}\n...[truncated ${value.length - max} chars]`;
+}

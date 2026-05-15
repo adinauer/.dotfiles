@@ -1,0 +1,323 @@
+import * as fsp from "node:fs/promises";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  type BenchmarkResult,
+  type CandidatePatch,
+  type ExperimentRecord,
+  type RunConfig,
+  formatDelta,
+  formatMetricSummary,
+  readJson,
+  readJsonIfExists,
+  runPaths,
+} from "./state";
+import { execGit } from "./worktree";
+
+interface ReportAttempt {
+  id: string;
+  title: string;
+  status: string;
+  statusClass: string;
+  record?: ExperimentRecord;
+  result: BenchmarkResult;
+  patch?: CandidatePatch;
+  patchUnavailable?: string;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\"/g, "&quot;");
+}
+
+function shortSha(value: string | undefined): string {
+  return value ? value.slice(0, 12) : "n/a";
+}
+
+function formatBytes(value: number): string {
+  return `${Math.round(value).toLocaleString()}B`;
+}
+
+function formatMs(value: number): string {
+  return `${value.toFixed(3)}ms`;
+}
+
+function titleFromSummary(summary: string): string {
+  const cleaned = summary.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "Candidate change";
+  const firstSentence = cleaned.match(/^(.+?[.!?])\s/)?.[1] ?? cleaned;
+  return firstSentence.replace(/[.!?]$/, "").slice(0, 110);
+}
+
+function statusClass(status: string): string {
+  if (status === "keep") return "kept";
+  if (status === "discard") return "discarded";
+  if (status === "crash") return "crashed";
+  return status;
+}
+
+function metricDelta(record: ExperimentRecord | undefined, key: keyof ExperimentRecord["comparison"]): string {
+  const value = record?.comparison[key];
+  return typeof value === "number" || value === null ? formatDelta(value) : "—";
+}
+
+function patchLineTable(diff: string): string {
+  if (!diff.trim()) return `<pre class="empty-patch"><code>No source diff captured for this attempt.</code></pre>`;
+
+  let oldLine: number | null = null;
+  let newLine: number | null = null;
+  const rows: string[] = [];
+
+  for (const rawLine of diff.split(/\r?\n/)) {
+    const hunk = rawLine.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+    if (hunk) {
+      oldLine = Number(hunk[1]);
+      newLine = Number(hunk[2]);
+      rows.push(`<tr class="hunk"><td></td><td></td><td>${escapeHtml(rawLine)}</td></tr>`);
+      continue;
+    }
+
+    if (oldLine == null || newLine == null || rawLine.startsWith("diff --git") || rawLine.startsWith("index ") || rawLine.startsWith("--- ") || rawLine.startsWith("+++ ")) {
+      rows.push(`<tr class="meta"><td></td><td></td><td>${escapeHtml(rawLine)}</td></tr>`);
+      continue;
+    }
+
+    if (rawLine.startsWith("+")) {
+      rows.push(`<tr class="add"><td></td><td>${newLine}</td><td>${escapeHtml(rawLine)}</td></tr>`);
+      newLine += 1;
+      continue;
+    }
+
+    if (rawLine.startsWith("-")) {
+      rows.push(`<tr class="del"><td>${oldLine}</td><td></td><td>${escapeHtml(rawLine)}</td></tr>`);
+      oldLine += 1;
+      continue;
+    }
+
+    if (rawLine.startsWith("\\")) {
+      rows.push(`<tr class="meta"><td></td><td></td><td>${escapeHtml(rawLine)}</td></tr>`);
+      continue;
+    }
+
+    rows.push(`<tr class="ctx"><td>${oldLine}</td><td>${newLine}</td><td>${escapeHtml(rawLine)}</td></tr>`);
+    oldLine += 1;
+    newLine += 1;
+  }
+
+  return `<table class="diff-table"><thead><tr><th>old</th><th>new</th><th>patch</th></tr></thead><tbody>${rows.join("\n")}</tbody></table>`;
+}
+
+async function keptCandidateCommits(pi: ExtensionAPI, root: string, baselineSha: string, signal?: AbortSignal): Promise<string[]> {
+  const result = await execGit(pi, root, ["log", "--reverse", "--format=%H%x00%s", `${baselineSha}..HEAD`], signal).catch(() => null);
+  if (!result) return [];
+  return result.stdout
+    .split(/\r?\n/)
+    .map((line) => {
+      const [sha, subject] = line.split("\0");
+      return subject?.startsWith("autoresearch:") ? sha : "";
+    })
+    .filter(Boolean);
+}
+
+async function commitPatch(pi: ExtensionAPI, root: string, commitSha: string, signal?: AbortSignal): Promise<CandidatePatch | undefined> {
+  const contextLines = 12;
+  const result = await execGit(pi, root, ["show", "--format=", `--unified=${contextLines}`, "--no-ext-diff", commitSha], signal).catch(() => null);
+  if (!result?.stdout.trim()) return undefined;
+  return { baseCommitSha: `${commitSha}^`, contextLines, diff: result.stdout };
+}
+
+async function readExperimentRecords(logPath: string): Promise<ExperimentRecord[]> {
+  const text = await fsp.readFile(logPath, "utf8").catch((error: any) => {
+    if (error?.code === "ENOENT") return "";
+    throw error;
+  });
+  const records: ExperimentRecord[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed.type === "experiment") records.push(parsed as ExperimentRecord);
+    } catch {
+      // Ignore malformed historical log lines; the report should still render the valid records.
+    }
+  }
+  return records;
+}
+
+function renderAttempt(attempt: ReportAttempt): string {
+  const record = attempt.record;
+  const result = attempt.result;
+  const comparison = record?.comparison;
+  const reasons = comparison?.reasons?.length ? comparison.reasons : [result.ok ? "Candidate passed validity checks." : result.error ?? "Candidate failed."];
+  const patch = attempt.patch?.diff ?? "";
+  const patchNote = attempt.patch
+    ? `Base: ${shortSha(attempt.patch.baseCommitSha)} · ${attempt.patch.contextLines} context lines · patch table includes old/new line numbers.`
+    : attempt.patchUnavailable ?? "Patch was not captured for this attempt.";
+
+  return `
+    <section class="attempt ${attempt.statusClass}" id="${attempt.id.toLowerCase()}">
+      <header class="attempt-head">
+        <div>
+          <p class="kicker">${escapeHtml(attempt.id)} · ${escapeHtml(attempt.status)}</p>
+          <h2>${escapeHtml(attempt.title)}</h2>
+        </div>
+        <span class="badge ${attempt.statusClass}">${escapeHtml(attempt.status)}</span>
+      </header>
+
+      <div class="metrics">
+        <div><span>Allocation</span><strong>${formatBytes(result.metrics.allocatedBytes)}</strong><em>${metricDelta(record, "allocationDeltaPct")}</em></div>
+        <div><span>CPU median</span><strong>${formatMs(result.metrics.cpuTimeMs)}</strong><em>${metricDelta(record, "cpuDeltaPct")}</em></div>
+        <div><span>Wall median</span><strong>${formatMs(result.metrics.wallTimeMs)}</strong><em>${metricDelta(record, "wallDeltaPct")}</em></div>
+        <div><span>GC</span><strong>${result.metrics.gcCount} / ${result.metrics.gcTimeMs.toFixed(1)}ms</strong><em>count ${metricDelta(record, "gcCountDeltaPct")}, time ${metricDelta(record, "gcTimeDeltaPct")}</em></div>
+      </div>
+
+      <div class="explain-grid">
+        <article><h3>What / why</h3><p>${escapeHtml(record?.summary ?? "Baseline reference measurement.")}</p></article>
+        <article><h3>Outcome</h3><p>${escapeHtml(formatMetricSummary(result))}</p></article>
+        <article><h3>Decision notes</h3><ul>${reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul></article>
+      </div>
+
+      <details open>
+        <summary>Patch with line numbers <span>${escapeHtml(patchNote)}</span></summary>
+        <div class="patch-scroll">${patchLineTable(patch)}</div>
+      </details>
+    </section>`;
+}
+
+export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?: AbortSignal): Promise<string> {
+  const paths = runPaths(root);
+  const config = await readJson<RunConfig>(paths.config);
+  const baseline = await readJson<BenchmarkResult>(paths.baseline);
+  const best = await readJsonIfExists<any>(paths.best);
+  const records = await readExperimentRecords(paths.log);
+  const keptCommits = await keptCandidateCommits(pi, root, config.baselineSha, signal);
+
+  const attemptNumberOffset = config.attemptNumberOffset ?? 0;
+  const attempts: ReportAttempt[] = [{
+    id: "BASE",
+    title: "Baseline",
+    status: "baseline",
+    statusClass: "baseline",
+    result: baseline,
+    patchUnavailable: `No patch. Baseline commit ${config.baselineSha}.`,
+  }];
+
+  for (const record of records) {
+    const id = `AR-${String(attemptNumberOffset + record.experimentNumber).padStart(2, "0")}`;
+    const keptCommitSha = record.effectiveDecision === "keep" ? keptCommits.shift() : undefined;
+    const patch = record.patch?.diff?.trim() ? record.patch : keptCommitSha ? await commitPatch(pi, root, keptCommitSha, signal) : undefined;
+    attempts.push({
+      id,
+      title: titleFromSummary(record.summary),
+      status: record.effectiveDecision,
+      statusClass: statusClass(record.effectiveDecision),
+      record,
+      result: record.result,
+      patch,
+      patchUnavailable: record.patch ? "Patch was empty for this attempt." : "Patch was not captured. Future runs capture dirty candidate diffs before reset.",
+    });
+  }
+
+  const nav = attempts.map((attempt) => {
+    const delta = attempt.record ? metricDelta(attempt.record, "allocationDeltaPct") : "reference";
+    return `<a class="nav-row ${attempt.statusClass}" href="#${attempt.id.toLowerCase()}"><span>${escapeHtml(attempt.id)}</span><strong>${escapeHtml(attempt.title)}</strong><em>${escapeHtml(attempt.status)} · ${escapeHtml(delta)}</em></a>`;
+  }).join("\n");
+
+  const referencedAttempts = (config.referenceRuns ?? []).flatMap((run) => run.attempts.map((attempt) => ({ run, attempt })));
+  const referencedHtml = referencedAttempts.length
+    ? `<section class="hero references" id="referenced-runs"><div class="eyebrow">Referenced previous attempts</div><h2>Already tried before this run</h2><p class="lead">The worker prompt includes these attempts and should prioritize new ideas instead of repeating them.</p><ul>${referencedAttempts.map(({ run, attempt }) => `<li><strong>AR-${String(attempt.attemptNumber).padStart(2, "0")}</strong> <span>${escapeHtml(run.runId)} · ${escapeHtml(attempt.decision)} · ${escapeHtml(formatDelta(attempt.allocationDeltaPct))}</span><br />${escapeHtml(attempt.summary)}</li>`).join("")}</ul></section>`
+    : "";
+  const generatedAt = new Date().toISOString();
+  const bestSummary = best ? formatMetricSummary(best) : "No best result recorded yet.";
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Autoresearch Report — ${escapeHtml(config.runId)}</title>
+  <style>
+    :root { --bg:#0b1020; --panel:#121a31; --panel2:#18223f; --text:#f8fbff; --muted:#aeb9d6; --line:rgba(255,255,255,.14); --green:#62e6a8; --red:#ff718d; --yellow:#f7d774; --blue:#69d7ff; --purple:#b08cff; }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { margin:0; color:var(--text); background: radial-gradient(circle at 20% 0%, rgba(105,215,255,.20), transparent 30rem), linear-gradient(180deg, #0b1020 0%, #0d1324 100%); font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    a { color:#bdecff; text-decoration:none; } a:hover { text-decoration:underline; }
+    code, pre, table.diff-table { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+    .layout { display:grid; grid-template-columns: 320px minmax(0, 1fr); min-height:100vh; }
+    aside { position:sticky; top:0; height:100vh; overflow:auto; padding:22px; border-right:1px solid var(--line); background:rgba(7,10,20,.76); backdrop-filter: blur(16px); }
+    aside h1 { margin:0 0 6px; font-size:22px; letter-spacing:-.03em; }
+    aside p { margin:0 0 18px; color:var(--muted); font-size:13px; }
+    .nav-row { display:grid; gap:2px; padding:11px 12px; margin:7px 0; border:1px solid transparent; border-radius:14px; color:var(--text); }
+    .nav-row:hover { background:rgba(255,255,255,.06); border-color:var(--line); text-decoration:none; }
+    .nav-row span { color:#d8f6ff; font-weight:900; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .nav-row strong { font-size:13px; line-height:1.25; }
+    .nav-row em { color:var(--muted); font-style:normal; font-size:12px; }
+    main { width:min(1280px, calc(100% - 48px)); margin:0 auto; padding:44px 0 72px; }
+    .hero, .attempt { border:1px solid var(--line); border-radius:24px; background:linear-gradient(180deg, rgba(18,26,49,.92), rgba(18,26,49,.70)); box-shadow:0 22px 70px rgba(0,0,0,.32); }
+    .hero { padding:32px; margin-bottom:24px; }
+    .eyebrow, .kicker { color:#d8f6ff; font-weight:900; letter-spacing:.08em; text-transform:uppercase; font-size:12px; }
+    .hero h2 { margin:8px 0 12px; font-size:clamp(34px, 5vw, 62px); line-height:1; letter-spacing:-.055em; }
+    .lead { max-width:900px; color:var(--muted); font-size:18px; }
+    .quick-stats, .metrics, .explain-grid { display:grid; gap:14px; }
+    .quick-stats { grid-template-columns:repeat(3, 1fr); margin-top:22px; }
+    .metrics { grid-template-columns:repeat(4, 1fr); margin:20px 0; }
+    .quick-stats div, .metrics div, article { padding:16px; border:1px solid var(--line); border-radius:16px; background:rgba(255,255,255,.04); }
+    span, .quick-stats span, .metrics span { color:var(--muted); font-size:12px; display:block; }
+    .quick-stats strong, .metrics strong { display:block; margin:3px 0; font-size:24px; letter-spacing:-.03em; }
+    em { color:var(--muted); font-style:normal; font-size:12px; }
+    .attempt { margin:24px 0; padding:26px; scroll-margin-top:24px; }
+    .attempt-head { display:flex; align-items:flex-start; justify-content:space-between; gap:20px; margin-bottom:8px; }
+    .attempt-head h2 { margin:5px 0 0; font-size:clamp(24px, 3vw, 38px); line-height:1.1; letter-spacing:-.04em; }
+    .badge { display:inline-flex; padding:7px 11px; border-radius:999px; color:#07111f; font-weight:900; text-transform:uppercase; font-size:12px; }
+    .badge.kept { background:var(--green); } .badge.discarded, .badge.crashed { background:var(--red); } .badge.baseline { background:var(--blue); }
+    .explain-grid { grid-template-columns:1fr 1fr 1fr; margin-bottom:18px; }
+    article h3 { margin:0 0 8px; font-size:15px; } article p { margin:0; color:var(--muted); } article ul { margin:0; padding-left:18px; color:var(--muted); }
+    .references ul { margin:18px 0 0; padding-left:20px; color:var(--muted); } .references li { margin:10px 0; } .references strong { color:var(--text); } .references span { display:inline; margin-left:8px; }
+    details { border:1px solid var(--line); border-radius:18px; overflow:hidden; background:rgba(2,5,14,.55); }
+    summary { cursor:pointer; padding:14px 18px; font-weight:850; background:rgba(255,255,255,.05); } summary span { display:inline; margin-left:8px; }
+    .patch-scroll { overflow:auto; max-height:760px; }
+    table.diff-table { width:100%; border-collapse:collapse; font-size:12px; line-height:1.45; }
+    .diff-table th { position:sticky; top:0; z-index:1; padding:7px 10px; color:var(--muted); text-align:right; background:#11182d; border-bottom:1px solid var(--line); }
+    .diff-table th:nth-child(3) { text-align:left; }
+    .diff-table td { padding:0 10px; white-space:pre; vertical-align:top; }
+    .diff-table td:nth-child(1), .diff-table td:nth-child(2) { width:62px; color:#7f8aa8; text-align:right; user-select:none; border-right:1px solid rgba(255,255,255,.08); }
+    .diff-table td:nth-child(3) { min-width:720px; }
+    tr.meta td, tr.hunk td { color:#b8c7f4; background:rgba(105,215,255,.07); font-weight:700; }
+    tr.add td { background:rgba(98,230,168,.10); } tr.add td:nth-child(3) { color:#b7ffd9; }
+    tr.del td { background:rgba(255,113,141,.10); } tr.del td:nth-child(3) { color:#ffc2ce; }
+    tr.ctx td { color:#eef7ff; }
+    .empty-patch { margin:0; padding:18px; color:var(--muted); }
+    @media (max-width: 980px) { .layout { grid-template-columns:1fr; } aside { position:relative; height:auto; } .quick-stats, .metrics, .explain-grid { grid-template-columns:1fr; } main { width:calc(100% - 28px); padding-top:18px; } }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside>
+      <h1>Autoresearch Report</h1>
+      <p>Run ${escapeHtml(config.runId)}<br />Generated ${escapeHtml(generatedAt)}</p>
+      ${referencedAttempts.length ? `<a class="nav-row" href="#referenced-runs"><span>REF</span><strong>Previous attempts</strong><em>${referencedAttempts.length} referenced</em></a>` : ""}
+      <nav aria-label="Attempt navigation">${nav}</nav>
+    </aside>
+    <main>
+      <section class="hero" id="top">
+        <div class="eyebrow">Sentry Java SDK overhead experiments</div>
+        <h2>Per-change results with measured outcome and patch context</h2>
+        <p class="lead">This report is generated automatically from <code>autoresearch.jsonl</code>. Patch blocks use expanded unified diffs with per-line old/new line numbers so changes are easier to locate and review. Candidate attempt numbers continue after referenced prior runs.</p>
+        <div class="quick-stats">
+          <div><span>Baseline</span><strong>${formatBytes(baseline.metrics.allocatedBytes)}</strong><em>${formatMs(baseline.metrics.cpuTimeMs)} CPU · ${formatMs(baseline.metrics.wallTimeMs)} wall</em></div>
+          <div><span>Current best</span><strong>${escapeHtml(bestSummary)}</strong></div>
+          <div><span>Progress</span><strong>${records.length}/${config.batchLimit}</strong><em>${records.some((record) => record.batchComplete) ? "batch complete" : "batch in progress"}</em></div>
+        </div>
+      </section>
+      ${referencedHtml}
+      ${attempts.map(renderAttempt).join("\n")}
+    </main>
+  </div>
+</body>
+</html>
+`;
+
+  await fsp.writeFile(paths.report, html, "utf8");
+  return paths.report;
+}
