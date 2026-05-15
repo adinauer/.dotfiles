@@ -292,20 +292,32 @@ function freeformText(parsed: ParsedArgs): string {
   return parsed.rest.join(" ").trim();
 }
 
+function cleanFreeformToken(token: string): string {
+  return token
+    .replace(/^["'([{]+/, "")
+    .replace(/["'\])},.;:]+$/, "");
+}
+
 function inferRepoInput(text: string, cwd: string): string | null {
-  const tokens = text.split(/\s+/).filter(Boolean);
-  const explicitPath = tokens.find((token) => token.includes("sentry-java") && (token.includes("/") || token.startsWith("~")));
-  if (explicitPath) return explicitPath.replace(/[,.]$/, "");
+  if (/\b(this|current) repo\b/i.test(text) && cwd.includes("sentry-java")) return cwd;
+
+  const tokens = text.split(/\s+/).map(cleanFreeformToken).filter(Boolean);
+  const explicitPath = tokens.find((token) => token.includes("sentry-java") && !token.includes("sentry-java-autoresearch") && (token.includes("/") || token.startsWith("~")));
+  if (explicitPath) {
+    const normalized = explicitPath.replace(/\/sentry-java\/.*$/, "/sentry-java");
+    if (path.basename(normalized) === "sentry-java") return normalized;
+  }
+
   if (/\bsentry-java\b/i.test(text)) return "~/repos/sentry-java";
   if (cwd.includes("sentry-java")) return cwd;
   return null;
 }
 
 function inferBaselineRef(text: string): string | null {
-  const labeled = text.match(/\b(?:baseline|base|from|branch|ref)\s+([^\s,;]+)/i)?.[1];
+  const labeled = cleanFreeformToken(text.match(/\b(?:baseline|base|from|branch|ref)\s+([^\s,;]+)/i)?.[1] ?? "");
   if (labeled && !/^(latest|last|previous|prev|run)$/i.test(labeled)) return labeled;
 
-  const tokens = text.split(/\s+/).map((token) => token.replace(/[,.]$/, ""));
+  const tokens = text.split(/\s+/).map(cleanFreeformToken);
   return tokens.find((token) =>
     /^(origin\/|main$|master$|[a-f0-9]{7,40}$)/i.test(token) &&
     !/^20\d{6}t\d{6}z-[a-z0-9]+$/i.test(token)
@@ -314,10 +326,20 @@ function inferBaselineRef(text: string): string | null {
 
 function inferReferenceRunInputs(text: string): { inputs: string[]; latest: boolean; fresh: boolean } {
   const runIds = [...text.matchAll(/\b20\d{6}t\d{6}z-[a-z0-9]+\b/gi)].map((match) => match[0]);
-  const paths = text.split(/\s+/).filter((token) => token.includes("sentry-java-autoresearch/")).map((token) => token.replace(/[,.]$/, ""));
+  const paths = text.split(/\s+/)
+    .map(cleanFreeformToken)
+    .filter((token) => token.includes("sentry-java-autoresearch/"))
+    .map((token) => token.replace(/\/(autoresearch-report\.html|autoresearch-results-presentation\.html)$/, ""));
   const fresh = /\b(no reference|no previous|fresh|from scratch)\b/i.test(text);
   const latest = !fresh && /\b(latest|last|previous|prev|continue|resume)\b/i.test(text);
   return { inputs: [...runIds, ...paths], latest, fresh };
+}
+
+function inferBatchLimit(text: string): number | null {
+  const match = text.match(/\b(\d{1,3})\s*(?:things|attempts|experiments|runs|tries|batches?)\b/i);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 async function currentBranch(pi: ExtensionAPI, repo: string, signal?: AbortSignal): Promise<string | null> {
@@ -590,7 +612,8 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const baselineRef = startInputs.baselineRef;
       const baselineSha = await resolveRef(pi, repo, baselineRef, ctx.signal);
       const runId = optionString(parsed.options, "run-id", defaultRunId());
-      const batchLimit = Math.max(1, Math.floor(optionNumber(parsed.options, "batch-limit", 10)));
+      const batchLimitFallback = inferBatchLimit(freeformText(parsed)) ?? 10;
+      const batchLimit = Math.max(1, Math.floor(optionNumber(parsed.options, "batch-limit", batchLimitFallback)));
       const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", 5)));
       const warmups = Math.max(0, Math.floor(optionNumber(parsed.options, "warmups", 1)));
       const cpuWallRegressionThreshold = Math.max(0, optionNumber(parsed.options, "cpu-wall-regression-threshold", 1.00));
