@@ -68,14 +68,41 @@ function baselineDelta(attempt: ReportAttempt, baseline: BenchmarkResult, metric
   return formatDelta(pct(attempt.result.metrics[metric], baseline.metrics[metric]));
 }
 
-function patchLineTable(diff: string): string {
+function changedLineKey(file: string, rawLine: string): string | null {
+  if (!file || (!rawLine.startsWith("+") && !rawLine.startsWith("-"))) return null;
+  if (rawLine.startsWith("+++") || rawLine.startsWith("---")) return null;
+  const sign = rawLine[0];
+  const text = rawLine.slice(1).trim();
+  if (!text) return null;
+  return `${file}\t${sign}\t${text}`;
+}
+
+function collectChangedLineKeys(diff: string): Set<string> {
+  const keys = new Set<string>();
+  let file = "";
+  for (const rawLine of diff.split(/\r?\n/)) {
+    const fileMatch = rawLine.match(/^diff --git a\/(.+?) b\//);
+    if (fileMatch) file = fileMatch[1] ?? "";
+    const key = changedLineKey(file, rawLine);
+    if (key) keys.add(key);
+  }
+  return keys;
+}
+
+function patchLineTable(diff: string, knownChanges?: Set<string>): string {
   if (!diff.trim()) return `<pre class="empty-patch"><code>No source diff captured for this attempt.</code></pre>`;
 
   let oldLine: number | null = null;
   let newLine: number | null = null;
+  let file = "";
   const rows: string[] = [];
+  let novelChangedLines = 0;
+  let knownChangedLines = 0;
 
   for (const rawLine of diff.split(/\r?\n/)) {
+    const fileMatch = rawLine.match(/^diff --git a\/(.+?) b\//);
+    if (fileMatch) file = fileMatch[1] ?? "";
+
     const hunk = rawLine.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
     if (hunk) {
       oldLine = Number(hunk[1]);
@@ -90,13 +117,19 @@ function patchLineTable(diff: string): string {
     }
 
     if (rawLine.startsWith("+")) {
-      rows.push(`<tr class="add"><td></td><td>${newLine}</td><td>${escapeHtml(rawLine)}</td></tr>`);
+      const known = knownChanges?.has(changedLineKey(file, rawLine) ?? "") ?? false;
+      if (known) knownChangedLines += 1;
+      else if (knownChanges) novelChangedLines += 1;
+      rows.push(`<tr class="add ${knownChanges ? (known ? "known-change" : "novel-change") : ""}"><td></td><td>${newLine}</td><td>${escapeHtml(rawLine)}${known ? " <span class=\"line-note\">known</span>" : ""}</td></tr>`);
       newLine += 1;
       continue;
     }
 
     if (rawLine.startsWith("-")) {
-      rows.push(`<tr class="del"><td>${oldLine}</td><td></td><td>${escapeHtml(rawLine)}</td></tr>`);
+      const known = knownChanges?.has(changedLineKey(file, rawLine) ?? "") ?? false;
+      if (known) knownChangedLines += 1;
+      else if (knownChanges) novelChangedLines += 1;
+      rows.push(`<tr class="del ${knownChanges ? (known ? "known-change" : "novel-change") : ""}"><td>${oldLine}</td><td></td><td>${escapeHtml(rawLine)}${known ? " <span class=\"line-note\">known</span>" : ""}</td></tr>`);
       oldLine += 1;
       continue;
     }
@@ -111,7 +144,10 @@ function patchLineTable(diff: string): string {
     newLine += 1;
   }
 
-  return `<table class="diff-table"><thead><tr><th>old</th><th>new</th><th>patch</th></tr></thead><tbody>${rows.join("\n")}</tbody></table>`;
+  const summary = knownChanges
+    ? `<div class="focused-summary"><strong>${novelChangedLines}</strong> new changed lines, <strong>${knownChangedLines}</strong> known changed lines from earlier/referenced attempts.</div>`
+    : "";
+  return `${summary}<table class="diff-table"><thead><tr><th>old</th><th>new</th><th>patch</th></tr></thead><tbody>${rows.join("\n")}</tbody></table>`;
 }
 
 async function keptCandidateCommits(pi: ExtensionAPI, root: string, baselineSha: string, signal?: AbortSignal): Promise<string[]> {
@@ -151,7 +187,38 @@ async function readExperimentRecords(logPath: string): Promise<ExperimentRecord[
   return records;
 }
 
-function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult): string {
+async function knownChangesFromRun(pi: ExtensionAPI, root: string, signal?: AbortSignal): Promise<Set<string>> {
+  const paths = runPaths(root);
+  const config = await readJsonIfExists<RunConfig>(paths.config);
+  if (!config) return new Set();
+
+  const records = await readExperimentRecords(paths.log);
+  const keptCommits = await keptCandidateCommits(pi, root, config.baselineSha, signal);
+  const known = new Set<string>();
+
+  for (const record of records) {
+    const keptCommitSha = record.effectiveDecision === "keep" ? keptCommits.shift() : undefined;
+    const patch = record.patch?.diff?.trim() ? record.patch : keptCommitSha ? await commitPatch(pi, root, keptCommitSha, signal) : undefined;
+    if (!patch?.diff) continue;
+    for (const key of collectChangedLineKeys(patch.diff)) known.add(key);
+  }
+
+  return known;
+}
+
+async function knownChangesFromReferencedRuns(pi: ExtensionAPI, config: RunConfig, signal?: AbortSignal): Promise<Set<string>> {
+  const known = new Set<string>();
+  for (const run of config.referenceRuns ?? []) {
+    try {
+      for (const key of await knownChangesFromRun(pi, run.path, signal)) known.add(key);
+    } catch {
+      // Missing/old referenced runs should not prevent generating the current report.
+    }
+  }
+  return known;
+}
+
+function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult, knownChanges: Set<string>): string {
   const record = attempt.record;
   const result = attempt.result;
   const comparison = record?.comparison;
@@ -186,7 +253,20 @@ function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult): strin
 
       <details open>
         <summary>Patch with line numbers <span>${escapeHtml(patchNote)}</span></summary>
-        <div class="patch-scroll">${patchLineTable(patch)}</div>
+        <div class="patch-tabs" data-tabs="${attempt.id.toLowerCase()}">
+          <div class="tab-buttons" role="tablist" aria-label="Patch views">
+            <button type="button" class="tab-button active" data-tab-target="${attempt.id.toLowerCase()}-focused">Focused patch</button>
+            <button type="button" class="tab-button" data-tab-target="${attempt.id.toLowerCase()}-full">Full patch vs baseline</button>
+          </div>
+          <div class="tab-panel active" id="${attempt.id.toLowerCase()}-focused">
+            <p class="tab-help">Highlights changed lines not seen in referenced or earlier attempts; known lines are dimmed.</p>
+            <div class="patch-scroll">${patchLineTable(patch, knownChanges)}</div>
+          </div>
+          <div class="tab-panel" id="${attempt.id.toLowerCase()}-full">
+            <p class="tab-help">Complete candidate patch against the baseline.</p>
+            <div class="patch-scroll">${patchLineTable(patch)}</div>
+          </div>
+        </div>
       </details>
     </section>`;
 }
@@ -229,6 +309,16 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
     const delta = baselineDelta(attempt, baseline, "allocatedBytes");
     return `<a class="nav-row ${attempt.statusClass}" href="#${attempt.id.toLowerCase()}"><span>${escapeHtml(attempt.id)}</span><strong>${escapeHtml(attempt.title)}</strong><em>${escapeHtml(attempt.status)} · ${escapeHtml(delta)} vs baseline</em></a>`;
   }).join("\n");
+
+  const knownChanges = await knownChangesFromReferencedRuns(pi, config, signal);
+  const renderedAttempts = attempts.map((attempt) => {
+    const knownBeforeAttempt = new Set(knownChanges);
+    const html = renderAttempt(attempt, baseline, knownBeforeAttempt);
+    if (attempt.patch?.diff) {
+      for (const key of collectChangedLineKeys(attempt.patch.diff)) knownChanges.add(key);
+    }
+    return html;
+  });
 
   const referencedAttempts = (config.referenceRuns ?? []).flatMap((run) => run.attempts.map((attempt) => ({ run, attempt })));
   const referencedHtml = referencedAttempts.length
@@ -281,6 +371,12 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
     .references ul { margin:18px 0 0; padding-left:20px; color:var(--muted); } .references li { margin:10px 0; } .references strong { color:var(--text); } .references span { display:inline; margin-left:8px; }
     details { border:1px solid var(--line); border-radius:18px; overflow:hidden; background:rgba(2,5,14,.55); }
     summary { cursor:pointer; padding:14px 18px; font-weight:850; background:rgba(255,255,255,.05); } summary span { display:inline; margin-left:8px; }
+    .tab-buttons { display:flex; gap:8px; padding:12px 12px 0; background:rgba(255,255,255,.025); }
+    .tab-button { appearance:none; border:1px solid var(--line); border-radius:999px; padding:8px 12px; color:var(--muted); background:rgba(255,255,255,.04); cursor:pointer; font-weight:800; }
+    .tab-button.active { color:#07111f; background:var(--blue); border-color:transparent; }
+    .tab-panel { display:none; } .tab-panel.active { display:block; }
+    .tab-help, .focused-summary { margin:0; padding:10px 18px; color:var(--muted); background:rgba(255,255,255,.025); border-top:1px solid rgba(255,255,255,.06); }
+    .focused-summary strong { color:var(--text); }
     .patch-scroll { overflow:auto; max-height:760px; }
     table.diff-table { width:100%; border-collapse:collapse; font-size:12px; line-height:1.45; }
     .diff-table th { position:sticky; top:0; z-index:1; padding:7px 10px; color:var(--muted); text-align:right; background:#11182d; border-bottom:1px solid var(--line); }
@@ -291,6 +387,9 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
     tr.meta td, tr.hunk td { color:#b8c7f4; background:rgba(105,215,255,.07); font-weight:700; }
     tr.add td { background:rgba(98,230,168,.10); } tr.add td:nth-child(3) { color:#b7ffd9; }
     tr.del td { background:rgba(255,113,141,.10); } tr.del td:nth-child(3) { color:#ffc2ce; }
+    tr.novel-change td { background:rgba(247,215,116,.20); } tr.novel-change td:nth-child(3) { color:#fff4c2; font-weight:800; }
+    tr.known-change td { opacity:.46; background:rgba(255,255,255,.035); } tr.known-change td:nth-child(3) { color:#aeb9d6; }
+    .line-note { display:inline; margin-left:10px; color:#7f8aa8; font-size:11px; font-weight:700; }
     tr.ctx td { color:#eef7ff; }
     .empty-patch { margin:0; padding:18px; color:var(--muted); }
     @media (max-width: 980px) { .layout { grid-template-columns:1fr; } aside { position:relative; height:auto; } .quick-stats, .metrics, .explain-grid { grid-template-columns:1fr; } main { width:calc(100% - 28px); padding-top:18px; } }
@@ -308,7 +407,7 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
       <section class="hero" id="top">
         <div class="eyebrow">Sentry Java SDK overhead experiments</div>
         <h2>Per-change results with measured outcome and patch context</h2>
-        <p class="lead">This report is generated automatically from <code>autoresearch.jsonl</code>. All percentages in this report are relative to the original baseline, so attempts are directly comparable. Patch blocks use expanded unified diffs with per-line old/new line numbers so changes are easier to locate and review. Candidate attempt numbers continue after referenced prior runs.</p>
+        <p class="lead">This report is generated automatically from <code>autoresearch.jsonl</code>. All percentages in this report are relative to the original baseline, so attempts are directly comparable. Patch blocks use expanded unified diffs with per-line old/new line numbers. The focused patch tab highlights changed lines that are new compared with referenced and earlier attempts. Candidate attempt numbers continue after referenced prior runs.</p>
         <div class="quick-stats">
           <div><span>Baseline</span><strong>${formatBytes(baseline.metrics.allocatedBytes)}</strong><em>${formatMs(baseline.metrics.cpuTimeMs)} CPU · ${formatMs(baseline.metrics.wallTimeMs)} wall</em></div>
           <div><span>Current best</span><strong>${escapeHtml(bestSummary)}</strong></div>
@@ -316,9 +415,20 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
         </div>
       </section>
       ${referencedHtml}
-      ${attempts.map((attempt) => renderAttempt(attempt, baseline)).join("\n")}
+      ${renderedAttempts.join("\n")}
     </main>
   </div>
+  <script>
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('.tab-button');
+      if (!button) return;
+      const tabs = button.closest('.patch-tabs');
+      if (!tabs) return;
+      tabs.querySelectorAll('.tab-button').forEach((item) => item.classList.toggle('active', item === button));
+      const target = button.getAttribute('data-tab-target');
+      tabs.querySelectorAll('.tab-panel').forEach((panel) => panel.classList.toggle('active', panel.id === target));
+    });
+  </script>
 </body>
 </html>
 `;

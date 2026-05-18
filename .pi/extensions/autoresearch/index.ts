@@ -791,7 +791,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       if (!current.ok || params.decision === "crash") {
         effectiveDecision = "crash";
       } else if (params.decision === "keep" && comparison.improved) {
-        bestCommitSha = await commitCandidate(pi, root, params.summary, signal);
+        bestCommitSha = await commitCandidate(pi, root, config.baselineSha, params.summary, signal);
         const tagRunId = config.runId.replace(/[^A-Za-z0-9._/-]+/g, "-");
         await tagCandidate(pi, root, `autoresearch/${tagRunId}/${attemptId.toLowerCase()}`, bestCommitSha, signal);
         const updatedBest: BestState = { ...current, bestCommitSha, experimentNumber, summary: params.summary };
