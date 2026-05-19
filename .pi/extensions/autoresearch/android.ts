@@ -185,20 +185,25 @@ async function waitForResult(pi: ExtensionAPI, serial: string, variantId: string
   throw new Error(`Timed out waiting for ${variantId} AUTORESEARCH_RESULT_JSON. logcat:\n${truncateText(output, 4000)}`);
 }
 
+function safeArtifactName(value: string): string {
+  return value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
 async function runVariantSample(
   pi: ExtensionAPI,
   serial: string,
   variant: VariantRuntime,
   artifactRoot: string,
-  kind: "baseline" | "candidate",
+  artifactGroup: string,
   sampleIndex: number,
   signal?: AbortSignal,
 ): Promise<{ durationMs: number; metricName: string; traceRelative: string; traceAbsolute: string; raw: string }> {
-  const traceRelative = path.join("traces", kind, variant.id, `sample-${sampleIndex + 1}.perfetto-trace`);
+  const sampleName = sampleIndex < 0 ? `warmup-${Math.abs(sampleIndex)}` : `sample-${sampleIndex + 1}`;
+  const traceRelative = path.join("traces", artifactGroup, variant.id, `${sampleName}.perfetto-trace`);
   const traceAbsolute = path.join(artifactRoot, traceRelative);
   await ensureDir(path.dirname(traceAbsolute));
 
-  const deviceTrace = `/data/misc/perfetto-traces/autoresearch-${kind}-${variant.id}-${sampleIndex + 1}.perfetto-trace`;
+  const deviceTrace = `/data/misc/perfetto-traces/autoresearch-${safeArtifactName(artifactGroup)}-${variant.id}-${sampleName}.perfetto-trace`;
   await adb(pi, serial, ["logcat", "-c"], signal, 30_000);
   await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000);
   await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
@@ -240,6 +245,7 @@ export async function runAndroidBenchmark(
   kind: "baseline" | "candidate",
   signal?: AbortSignal,
   onUpdate?: (update: any) => void,
+  artifactGroup = kind,
 ): Promise<BenchmarkResult> {
   const artifactRoot = config.artifactRoot ?? path.join(expandHome("~/repos/sentry-java-autoresearch-artifacts"), config.runId);
   const harnessDir = path.join(artifactRoot, "android-init-harness");
@@ -265,11 +271,11 @@ export async function runAndroidBenchmark(
     for (const variant of VARIANTS) {
       onUpdate?.({ content: [{ type: "text", text: `Measuring ${variant.name} (${samples} samples, ${warmups} warmups)` }] });
       for (let i = 0; i < warmups; i++) {
-        await runVariantSample(pi, serial, variant, artifactRoot, kind, -1 - i, signal).catch(() => undefined);
+        await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "warmups"), -1 - i, signal).catch(() => undefined);
       }
       const variantSamples = [];
       for (let i = 0; i < samples; i++) {
-        const sample = await runVariantSample(pi, serial, variant, artifactRoot, kind, i, signal);
+        const sample = await runVariantSample(pi, serial, variant, artifactRoot, artifactGroup, i, signal);
         rawLines.push(sample.raw);
         variantSamples.push({
           durationMs: sample.durationMs,

@@ -587,9 +587,10 @@ async function runScenarioBenchmark(
   kind: "baseline" | "candidate",
   signal?: AbortSignal,
   onUpdate?: (update: any) => void,
+  artifactGroup?: string,
 ): Promise<BenchmarkResult> {
   if (scenario.runnerType === "android-init-perfetto") {
-    return runAndroidBenchmark(pi, root, config, scenario, kind, signal, onUpdate);
+    return runAndroidBenchmark(pi, root, config, scenario, kind, signal, onUpdate, artifactGroup);
   }
   return runBenchmark(pi, root, config, kind, signal, onUpdate);
 }
@@ -852,7 +853,12 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const { root, config } = await loadRun(ctx.cwd);
       const paths = runPaths(root);
       const scenario = await scenarioForConfig(config);
-      const result = await runScenarioBenchmark(pi, root, config, scenario, "candidate", signal, onUpdate);
+      const experimentNumber = (await readExperimentCount(paths.log)) + 1;
+      const attemptNumber = (config.attemptNumberOffset ?? 0) + experimentNumber;
+      const attemptId = attemptIdForNumber(attemptNumber).toLowerCase();
+      const runStamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z").toLowerCase();
+      const artifactGroup = `attempts/${attemptId}/${runStamp}`;
+      const result = await runScenarioBenchmark(pi, root, config, scenario, "candidate", signal, onUpdate, artifactGroup);
       const patch = await candidatePatch(pi, root, config.baselineSha, signal).catch(() => undefined);
       const current: CurrentResult = { ...result, worktreeDirty: await worktreeDirty(pi, root, signal).catch(() => false), patch };
       await writeJson(paths.current, current);
