@@ -15,7 +15,7 @@ import {
 } from "./state";
 import { currentCommit } from "./worktree";
 
-interface RelayRuntime {
+export interface RelayRuntime {
   port: number;
   summary: () => RelaySummary;
   close: () => Promise<void>;
@@ -64,7 +64,7 @@ function parseEnvelopeItems(body: Buffer): string[] {
   return types;
 }
 
-async function startFakeRelay(): Promise<RelayRuntime> {
+export async function startFakeRelay(): Promise<RelayRuntime> {
   let envelopes = 0;
   const itemTypes: Record<string, number> = {};
 

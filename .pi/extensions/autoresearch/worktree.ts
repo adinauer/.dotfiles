@@ -62,6 +62,9 @@ export async function candidatePatch(pi: ExtensionAPI, worktreePath: string, bas
     "--",
     ".",
     ":(exclude).autoresearch",
+    ":(exclude).claude/settings.json",
+    ":(exclude).pi",
+    ":(exclude).pi/**",
     ":(exclude)autoresearch.md",
     ":(exclude)autoresearch.jsonl",
     ":(exclude)autoresearch.ideas.md",
@@ -70,55 +73,65 @@ export async function candidatePatch(pi: ExtensionAPI, worktreePath: string, bas
   return { baseCommitSha, contextLines, diff: diff.stdout };
 }
 
-function splitNullDelimited(value: string): string[] {
-  return value.split("\0").filter(Boolean);
+export async function currentBranchName(pi: ExtensionAPI, worktreePath: string, signal?: AbortSignal): Promise<string | null> {
+  const branch = (await execGit(pi, worktreePath, ["branch", "--show-current"], signal)).stdout.trim();
+  return branch || null;
 }
 
-function preserveAutoresearchFile(file: string): boolean {
-  return file === ".autoresearch" ||
-    file.startsWith(".autoresearch/") ||
-    file === ".claude/settings.json" ||
-    file.startsWith(".pi/") ||
-    file === "autoresearch.md" ||
-    file === "autoresearch.jsonl" ||
-    file === "autoresearch.ideas.md" ||
-    file === "autoresearch-report.html";
+async function branchExists(pi: ExtensionAPI, worktreePath: string, branchName: string, signal?: AbortSignal): Promise<boolean> {
+  const result = await pi.exec("git", ["-C", worktreePath, "rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`], { signal });
+  return result.code === 0;
 }
 
-export async function resetToCommit(pi: ExtensionAPI, worktreePath: string, sha: string, signal?: AbortSignal): Promise<void> {
-  const tracked = new Set<string>();
-  const diff = await execGit(pi, worktreePath, ["diff", "--name-only", "-z", sha, "--", "."], signal);
-  const cached = await execGit(pi, worktreePath, ["diff", "--cached", "--name-only", "-z", sha, "--", "."], signal);
-  for (const file of [...splitNullDelimited(diff.stdout), ...splitNullDelimited(cached.stdout)]) {
-    if (!preserveAutoresearchFile(file)) tracked.add(file);
+export async function switchToAttemptBranch(pi: ExtensionAPI, worktreePath: string, branchName: string, baselineSha: string, signal?: AbortSignal): Promise<void> {
+  if (await branchExists(pi, worktreePath, branchName, signal)) {
+    await execGit(pi, worktreePath, ["switch", branchName], signal);
+    const head = await currentCommit(pi, worktreePath, signal);
+    if (head !== baselineSha) throw new Error(`Attempt branch ${branchName} already exists at ${head}, not baseline ${baselineSha}.`);
+    return;
   }
+  await execGit(pi, worktreePath, ["switch", "-c", branchName, baselineSha], signal);
+}
 
-  const files = [...tracked];
-  for (let i = 0; i < files.length; i += 100) {
-    await execGit(pi, worktreePath, ["checkout", sha, "--", ...files.slice(i, i + 100)], signal);
-  }
+export async function ensureOnAttemptBranch(pi: ExtensionAPI, worktreePath: string, branchName: string, baselineSha: string, signal?: AbortSignal): Promise<void> {
+  const currentBranch = await currentBranchName(pi, worktreePath, signal);
+  if (currentBranch === branchName) return;
 
-  const untracked = await execGit(pi, worktreePath, ["ls-files", "--others", "--exclude-standard", "-z"], signal);
-  for (const file of splitNullDelimited(untracked.stdout)) {
-    if (preserveAutoresearchFile(file)) continue;
-    await fsp.rm(path.join(worktreePath, file), { force: true, recursive: true });
+  const head = await currentCommit(pi, worktreePath, signal);
+  if (head !== baselineSha) {
+    throw new Error(`Expected attempt ${branchName} to start from baseline ${baselineSha}, but current branch ${currentBranch ?? "detached HEAD"} is at ${head}.`);
   }
+  if (await branchExists(pi, worktreePath, branchName, signal)) {
+    throw new Error(`Attempt branch already exists but is not checked out: ${branchName}`);
+  }
+  await execGit(pi, worktreePath, ["switch", "-c", branchName], signal);
 }
 
 export async function tagCandidate(pi: ExtensionAPI, worktreePath: string, tagName: string, sha: string, signal?: AbortSignal): Promise<void> {
-  await execGit(pi, worktreePath, ["tag", "-f", tagName, sha], signal);
+  await execGit(pi, worktreePath, ["tag", tagName, sha], signal);
 }
 
-export async function commitCandidate(pi: ExtensionAPI, worktreePath: string, baseSha: string, summary: string, signal?: AbortSignal): Promise<string> {
-  await execGit(pi, worktreePath, ["add", "-A"], signal);
-  await execGit(pi, worktreePath, ["restore", "--staged", "--", ".autoresearch", "autoresearch.md", "autoresearch.jsonl", "autoresearch.ideas.md", "autoresearch-report.html"], signal);
+export async function commitCandidate(pi: ExtensionAPI, worktreePath: string, summary: string, signal?: AbortSignal): Promise<string> {
+  await execGit(pi, worktreePath, [
+    "add",
+    "-A",
+    "--",
+    ".",
+    ":(exclude).autoresearch",
+    ":(exclude).autoresearch/**",
+    ":(exclude).claude/settings.json",
+    ":(exclude).pi",
+    ":(exclude).pi/**",
+    ":(exclude)autoresearch.md",
+    ":(exclude)autoresearch.jsonl",
+    ":(exclude)autoresearch.ideas.md",
+    ":(exclude)autoresearch-report.html",
+  ], signal);
 
   const diff = await execGit(pi, worktreePath, ["diff", "--cached", "--name-only"], signal);
-  if (!diff.stdout.trim()) {
-    return baseSha;
-  }
+  if (!diff.stdout.trim()) return currentCommit(pi, worktreePath, signal);
 
   const subject = `autoresearch: ${summary.replace(/\s+/g, " ").trim().slice(0, 72) || "candidate"}`;
-  const tree = (await execGit(pi, worktreePath, ["write-tree"], signal)).stdout.trim();
-  return (await execGit(pi, worktreePath, ["commit-tree", tree, "-p", baseSha, "-m", subject], signal)).stdout.trim();
+  await execGit(pi, worktreePath, ["commit", "--no-verify", "-m", subject], signal);
+  return currentCommit(pi, worktreePath, signal);
 }

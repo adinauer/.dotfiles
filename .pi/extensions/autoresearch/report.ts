@@ -197,8 +197,9 @@ async function knownChangesFromRun(pi: ExtensionAPI, root: string, signal?: Abor
   const known = new Set<string>();
 
   for (const record of records) {
-    const keptCommitSha = record.effectiveDecision === "keep" ? keptCommits.shift() : undefined;
-    const patch = record.patch?.diff?.trim() ? record.patch : keptCommitSha ? await commitPatch(pi, root, keptCommitSha, signal) : undefined;
+    const fallbackKeptCommitSha = record.effectiveDecision === "keep" ? keptCommits.shift() : undefined;
+    const commitSha = record.attemptCommitSha ?? fallbackKeptCommitSha;
+    const patch = record.patch?.diff?.trim() ? record.patch : commitSha ? await commitPatch(pi, root, commitSha, signal) : undefined;
     if (!patch?.diff) continue;
     for (const key of collectChangedLineKeys(patch.diff)) known.add(key);
   }
@@ -216,6 +217,25 @@ async function knownChangesFromReferencedRuns(pi: ExtensionAPI, config: RunConfi
     }
   }
   return known;
+}
+
+function renderMetrics(attempt: ReportAttempt, baseline: BenchmarkResult): string {
+  const result = attempt.result;
+  if (result.android) {
+    const baselineVariants = new Map((baseline.android?.variants ?? []).map((variant) => [variant.id, variant]));
+    return result.android.variants.map((variant) => {
+      const baselineVariant = baselineVariants.get(variant.id);
+      const delta = baselineVariant && baselineVariant.medianDurationMs
+        ? `${((variant.medianDurationMs - baselineVariant.medianDurationMs) / baselineVariant.medianDurationMs * 100).toFixed(2)}%`
+        : "n/a";
+      return `<div><span>${escapeHtml(variant.name)}</span><strong>${variant.medianDurationMs.toFixed(1)}ms</strong><em>${escapeHtml(delta)} vs baseline · ${escapeHtml(variant.metricName)}</em></div>`;
+    }).join("\n");
+  }
+  return `
+        <div><span>Allocation</span><strong>${formatBytes(result.metrics.allocatedBytes)}</strong><em>${baselineDelta(attempt, baseline, "allocatedBytes")} vs baseline</em></div>
+        <div><span>CPU median</span><strong>${formatMs(result.metrics.cpuTimeMs)}</strong><em>${baselineDelta(attempt, baseline, "cpuTimeMs")} vs baseline</em></div>
+        <div><span>Wall median</span><strong>${formatMs(result.metrics.wallTimeMs)}</strong><em>${baselineDelta(attempt, baseline, "wallTimeMs")} vs baseline</em></div>
+        <div><span>GC</span><strong>${result.metrics.gcCount} / ${result.metrics.gcTimeMs.toFixed(1)}ms</strong><em>count ${baselineDelta(attempt, baseline, "gcCount")}, time ${baselineDelta(attempt, baseline, "gcTimeMs")} vs baseline</em></div>`;
 }
 
 function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult, knownChanges: Set<string>): string {
@@ -239,10 +259,7 @@ function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult, knownC
       </header>
 
       <div class="metrics">
-        <div><span>Allocation</span><strong>${formatBytes(result.metrics.allocatedBytes)}</strong><em>${baselineDelta(attempt, baseline, "allocatedBytes")} vs baseline</em></div>
-        <div><span>CPU median</span><strong>${formatMs(result.metrics.cpuTimeMs)}</strong><em>${baselineDelta(attempt, baseline, "cpuTimeMs")} vs baseline</em></div>
-        <div><span>Wall median</span><strong>${formatMs(result.metrics.wallTimeMs)}</strong><em>${baselineDelta(attempt, baseline, "wallTimeMs")} vs baseline</em></div>
-        <div><span>GC</span><strong>${result.metrics.gcCount} / ${result.metrics.gcTimeMs.toFixed(1)}ms</strong><em>count ${baselineDelta(attempt, baseline, "gcCount")}, time ${baselineDelta(attempt, baseline, "gcTimeMs")} vs baseline</em></div>
+        ${renderMetrics(attempt, baseline)}
       </div>
 
       <div class="explain-grid">
@@ -290,9 +307,10 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
   }];
 
   for (const record of records) {
-    const id = `AR-${String(attemptNumberOffset + record.experimentNumber).padStart(2, "0")}`;
-    const keptCommitSha = record.effectiveDecision === "keep" ? keptCommits.shift() : undefined;
-    const patch = record.patch?.diff?.trim() ? record.patch : keptCommitSha ? await commitPatch(pi, root, keptCommitSha, signal) : undefined;
+    const id = record.attemptId ?? `AR-${String(attemptNumberOffset + record.experimentNumber).padStart(2, "0")}`;
+    const fallbackKeptCommitSha = record.effectiveDecision === "keep" ? keptCommits.shift() : undefined;
+    const commitSha = record.attemptCommitSha ?? fallbackKeptCommitSha;
+    const patch = record.patch?.diff?.trim() ? record.patch : commitSha ? await commitPatch(pi, root, commitSha, signal) : undefined;
     attempts.push({
       id,
       title: titleFromSummary(record.summary),
@@ -301,7 +319,7 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
       record,
       result: record.result,
       patch,
-      patchUnavailable: record.patch ? "Patch was empty for this attempt." : "Patch was not captured. Future runs capture dirty candidate diffs before reset.",
+      patchUnavailable: record.patch ? "Patch was empty for this attempt." : "Patch was not captured for this attempt.",
     });
   }
 
@@ -405,11 +423,12 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
     </aside>
     <main>
       <section class="hero" id="top">
-        <div class="eyebrow">Sentry Java SDK overhead experiments</div>
+        <div class="eyebrow">${escapeHtml(config.scenarioName ?? "Sentry Java SDK overhead experiments")}</div>
         <h2>Per-change results with measured outcome and patch context</h2>
         <p class="lead">This report is generated automatically from <code>autoresearch.jsonl</code>. All percentages in this report are relative to the original baseline, so attempts are directly comparable. Patch blocks use expanded unified diffs with per-line old/new line numbers. The focused patch tab highlights changed lines that are new compared with referenced and earlier attempts. Candidate attempt numbers continue after referenced prior runs.</p>
         <div class="quick-stats">
-          <div><span>Baseline</span><strong>${formatBytes(baseline.metrics.allocatedBytes)}</strong><em>${formatMs(baseline.metrics.cpuTimeMs)} CPU · ${formatMs(baseline.metrics.wallTimeMs)} wall</em></div>
+          <div><span>Scenario</span><strong>${escapeHtml(config.scenarioId ?? "jvm-mixed")}</strong><em>${escapeHtml(config.runnerType ?? "jvm-gradle-fake-relay")}</em></div>
+          <div><span>Baseline</span><strong>${escapeHtml(formatMetricSummary(baseline))}</strong><em>${config.artifactRoot ? `Artifacts: ${escapeHtml(config.artifactRoot)}` : ""}</em></div>
           <div><span>Current best</span><strong>${escapeHtml(bestSummary)}</strong></div>
           <div><span>Progress</span><strong>${records.length}/${config.batchLimit}</strong><em>${records.some((record) => record.batchComplete) ? "batch complete" : "batch in progress"}</em></div>
         </div>

@@ -1,0 +1,28 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET" />
+
+  <application
+    android:theme="@style/AutoresearchTheme"
+    android:label="Autoresearch Android Init">
+    <meta-data android:name="io.sentry.dsn" android:value="${sentryDsn}" />
+    <meta-data android:name="io.sentry.debug" android:value="false" />
+    <meta-data android:name="io.sentry.traces.sample-rate" android:value="1.0" />
+    <meta-data android:name="io.sentry.traces.user-interaction.enable" android:value="true" />
+    <meta-data android:name="io.sentry.attach-screenshot" android:value="true" />
+    <meta-data android:name="io.sentry.attach-view-hierarchy" android:value="true" />
+    <meta-data android:name="io.sentry.session-replay.session-sample-rate" android:value="1.0" />
+    <meta-data android:name="io.sentry.session-replay.on-error-sample-rate" android:value="1.0" />
+    <meta-data android:name="io.sentry.logs.enabled" android:value="true" />
+    <meta-data android:name="io.sentry.tombstone.enable" android:value="true" />
+    <meta-data android:name="io.sentry.profiling.enable-app-start" android:value="true" />
+
+    <activity
+      android:name=".MainActivity"
+      android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

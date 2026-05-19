@@ -1,0 +1,7 @@
+{
+  "id": "jvm-mixed",
+  "name": "JVM mixed SDK workload",
+  "description": "Existing JVM/core workload with Sentry.init, events, transactions, logs, serialization, async HTTP transport, and fake Relay.",
+  "runnerType": "jvm-gradle-fake-relay",
+  "regressionTolerance": 1.0
+}

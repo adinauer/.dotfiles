@@ -39,6 +39,13 @@ export interface RunConfig {
   cpuWallRegressionThreshold: number;
   attemptNumberOffset: number;
   referenceRuns?: ReferenceRunSummary[];
+  scenarioId?: string;
+  scenarioName?: string;
+  runnerType?: string;
+  artifactRoot?: string;
+  androidDeviceSerial?: string;
+  androidDeviceModel?: string;
+  androidRegressionTolerance?: number;
 }
 
 export interface BenchmarkSample {
@@ -54,6 +61,38 @@ export interface RelaySummary {
   itemTypes: Record<string, number>;
 }
 
+export interface ArtifactRef {
+  relativePath: string;
+  absolutePath: string;
+}
+
+export interface AndroidHotspot {
+  name: string;
+  durationMs: number;
+}
+
+export interface AndroidVariantSample {
+  durationMs: number;
+  trace?: ArtifactRef;
+  rawOutput?: string;
+}
+
+export interface AndroidVariantResult {
+  id: string;
+  name: string;
+  metricName: string;
+  medianDurationMs: number;
+  samples: AndroidVariantSample[];
+  hotspots?: AndroidHotspot[];
+}
+
+export interface AndroidBenchmarkDetails {
+  deviceSerial: string;
+  deviceModel?: string;
+  artifactRoot: string;
+  variants: AndroidVariantResult[];
+}
+
 export interface BenchmarkResult {
   ok: boolean;
   kind: "baseline" | "candidate";
@@ -65,6 +104,7 @@ export interface BenchmarkResult {
   relay: RelaySummary;
   rawOutput?: string;
   error?: string;
+  android?: AndroidBenchmarkDetails;
 }
 
 export interface BestState extends BenchmarkResult {
@@ -89,6 +129,9 @@ export interface ExperimentRecord {
   timestamp: string;
   runId: string;
   experimentNumber: number;
+  attemptId?: string;
+  attemptBranchName?: string;
+  attemptCommitSha?: string;
   requestedDecision: Decision;
   effectiveDecision: Decision;
   summary: string;
@@ -212,7 +255,65 @@ function sameItemTypes(a: RelaySummary, b: RelaySummary): boolean {
   return a.envelopes === b.envelopes;
 }
 
+function androidVariantMap(result: BenchmarkResult): Map<string, AndroidVariantResult> {
+  return new Map((result.android?.variants ?? []).map((variant) => [variant.id, variant]));
+}
+
+function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number): Comparison {
+  const reasons: string[] = [];
+  if (!candidate.ok) reasons.push(candidate.error || "candidate did not produce valid Android metrics");
+
+  const candidateVariants = androidVariantMap(candidate);
+  const bestVariants = androidVariantMap(best);
+  const baselineVariants = androidVariantMap(baseline);
+  const variantIds = [...baselineVariants.keys()];
+
+  let improvedAny = false;
+  let regressed = false;
+  const deltas: number[] = [];
+  for (const id of variantIds) {
+    const candidateVariant = candidateVariants.get(id);
+    const bestVariant = bestVariants.get(id);
+    if (!candidateVariant || !bestVariant) {
+      reasons.push(`missing Android variant measurement: ${id}`);
+      regressed = true;
+      continue;
+    }
+
+    const delta = pct(candidateVariant.medianDurationMs, bestVariant.medianDurationMs);
+    if (delta != null) deltas.push(delta);
+    if (delta != null && delta < 0) improvedAny = true;
+    if (delta != null && delta > threshold * 100) {
+      regressed = true;
+      reasons.push(`${candidateVariant.name} regressed by ${delta.toFixed(2)}%, beyond ${(threshold * 100).toFixed(1)}% tolerance`);
+    }
+  }
+
+  const allocationDeltaPct = deltas.length ? deltas.reduce((sum, value) => sum + value, 0) / deltas.length : null;
+  const envelopeEquivalent = candidate.ok;
+  const guardrailsPassed = candidate.ok && !regressed;
+  const improved = candidate.ok && improvedAny && !regressed;
+  if (!improved && candidate.ok && reasons.length === 0) reasons.push("candidate did not improve any co-primary Android init variant");
+
+  return {
+    valid: candidate.ok && variantIds.length > 0 && !variantIds.some((id) => !candidateVariants.has(id)),
+    improved,
+    guardrailsPassed,
+    envelopeEquivalent,
+    allocationDeltaPct,
+    gcTimeDeltaPct: null,
+    gcCountDeltaPct: null,
+    cpuDeltaPct: null,
+    wallDeltaPct: allocationDeltaPct,
+    reasons,
+  };
+}
+
 export function compareResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number): Comparison {
+  if (candidate.android || best.android || baseline.android) {
+    return compareAndroidResult(candidate, best, baseline, threshold);
+  }
+
   const reasons: string[] = [];
   if (!candidate.ok) reasons.push(candidate.error || "candidate did not produce valid metrics");
 
@@ -253,6 +354,11 @@ export function compareResult(candidate: BenchmarkResult, best: BenchmarkResult,
 
 export function formatMetricSummary(result: BenchmarkResult): string {
   if (!result.ok) return `crash: ${result.error ?? "unknown error"}`;
+  if (result.android) {
+    return result.android.variants
+      .map((variant) => `${variant.id}=${variant.medianDurationMs.toFixed(1)}ms`)
+      .join("  ") || "android=no variants";
+  }
   const m = result.metrics;
   return [
     `alloc=${Math.round(m.allocatedBytes).toLocaleString()}B`,
