@@ -42,5 +42,6 @@ public final class ManualInitApplication extends Application {
     } finally {
       Trace.endSection();
     }
+    LoggedInUser.setOnSentryScope();
   }
 }
