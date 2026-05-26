@@ -1,6 +1,7 @@
 package io.sentry.autoresearch.androidinit;
 
 import android.app.Application;
+import android.content.Context;
 import android.os.SystemClock;
 import android.os.Trace;
 import android.util.Log;
@@ -8,6 +9,12 @@ import io.sentry.Sentry;
 import io.sentry.android.core.SentryAndroid;
 
 public final class ManualInitApplication extends Application {
+  @Override
+  protected void attachBaseContext(Context base) {
+    super.attachBaseContext(base);
+    BtraceSupport.initialize(base);
+  }
+
   @Override
   public void onCreate() {
     super.onCreate();

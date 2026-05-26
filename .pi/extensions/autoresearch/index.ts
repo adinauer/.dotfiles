@@ -464,7 +464,7 @@ async function writeRunReadme(config: RunConfig, baseline: BenchmarkResult): Pro
   const paths = runPaths(config.worktreePath);
   const isAndroid = config.runnerType === "android-init-perfetto";
   const objective = isAndroid
-    ? "Reduce Android `SentryAndroid.init` cold-start overhead. Manual cold startup and auto-provider cold startup are co-primary. Use Perfetto traces and harness output under the artifact root. Do not add production SDK trace hooks for measurement."
+    ? "Reduce Android `SentryAndroid.init` cold-start overhead. Manual cold startup and auto-provider cold startup are co-primary. Use plain harness timings and plain Perfetto traces under the artifact root for scoring. A separate btrace diagnostic trace is captured after scored samples for method-level analysis only. Do not add production SDK trace hooks for measurement."
     : "Reduce JVM/core Sentry Java SDK allocation and GC overhead for the mixed workload in this worktree. CPU and wall time are guardrails, not the primary score. Do not optimize Android or Spring Boot for this v1 run.";
   const workflowStep = isAndroid
     ? "The tool commits each attempt on its own branch, then switches to a fresh branch at the baseline for the next attempt. Keep decisions follow a Pareto policy across both Android variants."
@@ -489,6 +489,7 @@ ${objective}
 - Batch size: ${config.batchSize ?? config.batchLimit}
 - Samples: ${config.samples}
 - Warmups: ${config.warmups}
+- Android btrace diagnostic: ${config.androidBtraceEnabled === false ? "disabled" : `enabled (${config.androidBtraceDurationSeconds ?? 8}s, sample interval ${config.androidBtraceSampleIntervalNs ?? 1000000}ns, diagnostic-only)`}
 - CPU/wall guardrail: ${(config.cpuWallRegressionThreshold * 100).toFixed(1)}%
 - Attempt number offset: ${config.attemptNumberOffset ?? 0}
 - Referenced runs: ${(config.referenceRuns ?? []).map((run) => `${run.runId} (${run.path})`).join(", ") || "none"}
@@ -688,7 +689,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const runId = optionString(parsed.options, "run-id", defaultRunId());
       const batchLimitFallback = inferBatchLimit(freeformText(parsed)) ?? 10;
       const batchLimit = Math.max(1, Math.floor(optionNumber(parsed.options, "batch-limit", batchLimitFallback)));
-      const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", scenario.runnerType === "android-init-perfetto" ? 3 : 5)));
+      const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", 5)));
       const warmups = Math.max(0, Math.floor(optionNumber(parsed.options, "warmups", scenario.runnerType === "android-init-perfetto" ? 0 : 1)));
       const thresholdDefault = scenario.regressionTolerance ?? (scenario.runnerType === "android-init-perfetto" ? 0.05 : 1.00);
       const cpuWallRegressionThreshold = Math.max(0, optionNumber(parsed.options, "cpu-wall-regression-threshold", thresholdDefault));
@@ -748,6 +749,9 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         androidDeviceSerial: androidDevice?.serial,
         androidDeviceModel: androidDevice?.model,
         androidRegressionTolerance: scenario.runnerType === "android-init-perfetto" ? cpuWallRegressionThreshold : undefined,
+        androidBtraceEnabled: scenario.runnerType === "android-init-perfetto" ? true : undefined,
+        androidBtraceDurationSeconds: scenario.runnerType === "android-init-perfetto" ? 8 : undefined,
+        androidBtraceSampleIntervalNs: scenario.runnerType === "android-init-perfetto" ? 1_000_000 : undefined,
       };
 
       await ensureDir(runPaths(worktreePath).stateDir);

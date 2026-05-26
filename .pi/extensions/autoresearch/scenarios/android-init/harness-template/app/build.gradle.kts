@@ -1,5 +1,7 @@
 plugins { id("com.android.application") }
 
+val autoresearchBtrace = providers.gradleProperty("autoresearchBtrace").map(String::toBoolean).orElse(false).get()
+
 android {
   namespace = "io.sentry.autoresearch.androidinit"
   compileSdk = 36
@@ -20,12 +22,14 @@ android {
       applicationIdSuffix = ".manual"
       buildConfigField("String", "AUTORESEARCH_VARIANT", "\"manual-cold-start\"")
       buildConfigField("String", "AUTORESEARCH_DSN", "\"${System.getenv("AUTORESEARCH_DSN") ?: ""}\"")
+      buildConfigField("boolean", "AUTORESEARCH_ENABLE_BTRACE", autoresearchBtrace.toString())
     }
     create("autoProvider") {
       dimension = "initMode"
       applicationIdSuffix = ".autoprovider"
       buildConfigField("String", "AUTORESEARCH_VARIANT", "\"auto-provider-cold-start\"")
       buildConfigField("String", "AUTORESEARCH_DSN", "\"${System.getenv("AUTORESEARCH_DSN") ?: ""}\"")
+      buildConfigField("boolean", "AUTORESEARCH_ENABLE_BTRACE", autoresearchBtrace.toString())
     }
   }
 
@@ -34,4 +38,7 @@ android {
 
 dependencies {
   implementation("io.sentry:sentry-android:${System.getenv("AUTORESEARCH_SENTRY_VERSION") ?: "8.41.0"}")
+  if (autoresearchBtrace) {
+    implementation("com.bytedance.btrace:rhea-inhouse:3.0.0")
+  }
 }

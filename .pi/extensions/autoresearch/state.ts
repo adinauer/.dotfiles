@@ -46,6 +46,9 @@ export interface RunConfig {
   androidDeviceSerial?: string;
   androidDeviceModel?: string;
   androidRegressionTolerance?: number;
+  androidBtraceEnabled?: boolean;
+  androidBtraceDurationSeconds?: number;
+  androidBtraceSampleIntervalNs?: number;
 }
 
 export interface BenchmarkSample {
@@ -77,12 +80,22 @@ export interface AndroidVariantSample {
   rawOutput?: string;
 }
 
+export interface AndroidBtraceDiagnostic {
+  ok: boolean;
+  durationSeconds: number;
+  sampleIntervalNs?: number;
+  trace?: ArtifactRef;
+  rawOutput?: string;
+  error?: string;
+}
+
 export interface AndroidVariantResult {
   id: string;
   name: string;
   metricName: string;
   medianDurationMs: number;
   samples: AndroidVariantSample[];
+  btrace?: AndroidBtraceDiagnostic;
   hotspots?: AndroidHotspot[];
 }
 

@@ -219,6 +219,25 @@ async function knownChangesFromReferencedRuns(pi: ExtensionAPI, config: RunConfi
   return known;
 }
 
+function artifactLink(absolutePath: string, label: string): string {
+  return `<a href="${escapeHtml(encodeURI(`file://${absolutePath}`))}">${escapeHtml(label)}</a>`;
+}
+
+function renderAndroidDiagnostics(result: BenchmarkResult): string {
+  if (!result.android) return "";
+  const rows = result.android.variants.map((variant) => {
+    const plainTraces = variant.samples
+      .map((sample, index) => sample.trace ? artifactLink(sample.trace.absolutePath, `plain sample ${index + 1}`) : "")
+      .filter(Boolean)
+      .join(" · ") || "n/a";
+    const btrace = variant.btrace?.ok && variant.btrace.trace
+      ? artifactLink(variant.btrace.trace.absolutePath, `btrace ${variant.btrace.durationSeconds}s diagnostic`)
+      : `btrace unavailable${variant.btrace?.error ? `: ${escapeHtml(variant.btrace.error)}` : ""}`;
+    return `<tr><td>${escapeHtml(variant.name)}</td><td>${plainTraces}</td><td>${btrace}</td></tr>`;
+  }).join("\n");
+  return `<details class="artifacts"><summary>Android trace artifacts <span>plain traces are scored; btrace is diagnostic-only</span></summary><table><thead><tr><th>Variant</th><th>Plain Perfetto traces</th><th>btrace Perfetto trace</th></tr></thead><tbody>${rows}</tbody></table></details>`;
+}
+
 function renderMetrics(attempt: ReportAttempt, baseline: BenchmarkResult): string {
   const result = attempt.result;
   if (result.android) {
@@ -267,6 +286,8 @@ function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult, knownC
         <article><h3>Outcome</h3><p>${escapeHtml(formatMetricSummary(result))}</p></article>
         <article><h3>Decision notes</h3><ul>${reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul></article>
       </div>
+
+      ${renderAndroidDiagnostics(result)}
 
       <details open>
         <summary>Patch with line numbers <span>${escapeHtml(patchNote)}</span></summary>
@@ -388,6 +409,9 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
     article h3 { margin:0 0 8px; font-size:15px; } article p { margin:0; color:var(--muted); } article ul { margin:0; padding-left:18px; color:var(--muted); }
     .references ul { margin:18px 0 0; padding-left:20px; color:var(--muted); } .references li { margin:10px 0; } .references strong { color:var(--text); } .references span { display:inline; margin-left:8px; }
     details { border:1px solid var(--line); border-radius:18px; overflow:hidden; background:rgba(2,5,14,.55); }
+    details.artifacts { margin-bottom:18px; }
+    details.artifacts table { width:100%; border-collapse:collapse; }
+    details.artifacts th, details.artifacts td { padding:10px 12px; border-top:1px solid rgba(255,255,255,.08); text-align:left; vertical-align:top; }
     summary { cursor:pointer; padding:14px 18px; font-weight:850; background:rgba(255,255,255,.05); } summary span { display:inline; margin-left:8px; }
     .tab-buttons { display:flex; gap:8px; padding:12px 12px 0; background:rgba(255,255,255,.025); }
     .tab-button { appearance:none; border:1px solid var(--line); border-radius:999px; padding:8px 12px; color:var(--muted); background:rgba(255,255,255,.04); cursor:pointer; font-weight:800; }

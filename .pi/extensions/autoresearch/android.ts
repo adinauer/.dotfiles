@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as fsp from "node:fs/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  type AndroidBtraceDiagnostic,
   type AndroidVariantResult,
   type BenchmarkResult,
   type BenchmarkSample,
@@ -28,6 +29,10 @@ interface VariantRuntime {
   assembleTask: string;
   apkPath: string;
 }
+
+const BTRACE_JAR_URL = "https://repo1.maven.org/maven2/com/bytedance/btrace/rhea-trace-processor/3.0.0/rhea-trace-processor-3.0.0.jar";
+const BTRACE_DEFAULT_DURATION_SECONDS = 8;
+const BTRACE_DEFAULT_SAMPLE_INTERVAL_NS = 1_000_000;
 
 const VARIANTS: VariantRuntime[] = [
   {
@@ -131,18 +136,18 @@ async function publishSdk(pi: ExtensionAPI, root: string, mavenRepo: string, sig
   }
 }
 
-async function buildHarness(pi: ExtensionAPI, root: string, harnessDir: string, mavenRepo: string, sentryVersion: string, dsn: string, signal?: AbortSignal): Promise<void> {
+async function buildHarness(pi: ExtensionAPI, root: string, harnessDir: string, mavenRepo: string, sentryVersion: string, dsn: string, signal?: AbortSignal, enableBtrace = false): Promise<void> {
   const tasks = VARIANTS.map((variant) => variant.assembleTask).join(" ");
   const cmd = [
     `cd ${shellQuote(harnessDir)}`,
     `export AUTORESEARCH_MAVEN_REPO=${shellQuote(mavenRepo)}`,
     `export AUTORESEARCH_SENTRY_VERSION=${shellQuote(sentryVersion)}`,
     `export AUTORESEARCH_DSN=${shellQuote(dsn)}`,
-    `${shellQuote(path.join(root, "gradlew"))} ${tasks} --no-daemon --console=plain -q`,
+    `${shellQuote(path.join(root, "gradlew"))} ${tasks} -PautoresearchBtrace=${enableBtrace ? "true" : "false"} --no-daemon --console=plain -q`,
   ].join(" && ");
   const result = await pi.exec("bash", ["-lc", cmd], { signal, timeout: 30 * 60 * 1000 });
   if (result.code !== 0) {
-    throw new Error(`Building Android init harness failed\n${truncateText(`${result.stdout ?? ""}\n${result.stderr ?? ""}`, 8000)}`);
+    throw new Error(`Building Android init harness${enableBtrace ? " with btrace" : ""} failed\n${truncateText(`${result.stdout ?? ""}\n${result.stderr ?? ""}`, 8000)}`);
   }
 }
 
@@ -156,6 +161,40 @@ async function installApks(pi: ExtensionAPI, serial: string, harnessDir: string,
   for (const variant of VARIANTS) {
     await adb(pi, serial, ["install", "-r", path.join(harnessDir, variant.apkPath)], signal, 5 * 60 * 1000);
   }
+}
+
+async function ensureBtraceJar(pi: ExtensionAPI, signal?: AbortSignal): Promise<string> {
+  const dir = expandHome("~/.cache/pi-autoresearch/btrace");
+  const jar = path.join(dir, "rhea-trace-shell-3.0.0.jar");
+  try {
+    const stat = await fsp.stat(jar);
+    if (stat.size > 1024 * 1024) return jar;
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+
+  await ensureDir(dir);
+  const tmp = `${jar}.tmp-${process.pid}-${Date.now()}`;
+  const result = await pi.exec("curl", ["-sSL", "--fail", BTRACE_JAR_URL, "-o", tmp], { signal, timeout: 5 * 60 * 1000 });
+  if (result.code !== 0) {
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    throw new Error(`Downloading btrace CLI failed\n${truncateText(result.stderr || result.stdout || "", 4000)}`);
+  }
+  const stat = await fsp.stat(tmp);
+  if (stat.size <= 1024 * 1024) {
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    throw new Error(`Downloaded btrace CLI is unexpectedly small (${stat.size} bytes)`);
+  }
+  await fsp.rename(tmp, jar);
+  return jar;
+}
+
+async function assertBtraceCompatibleDevice(pi: ExtensionAPI, serial: string, signal?: AbortSignal): Promise<string> {
+  const abi = (await adbOutput(pi, serial, ["shell", "getprop", "ro.product.cpu.abi"], signal, 30_000)).trim();
+  if (abi !== "arm64-v8a" && abi !== "armeabi-v7a") {
+    throw new Error(`btrace only supports arm64-v8a/armeabi-v7a devices; ${serial} reports ${abi || "unknown ABI"}`);
+  }
+  return abi;
 }
 
 function parseResultFromLogcat(output: string, expectedVariant: string): { durationMs: number; metricName: string; raw: string } | null {
@@ -224,10 +263,117 @@ async function runVariantSample(
   return { durationMs: parsed.durationMs, metricName: parsed.metricName, traceRelative, traceAbsolute, raw: parsed.raw };
 }
 
+async function runVariantBtraceDiagnostic(
+  pi: ExtensionAPI,
+  serial: string,
+  variant: VariantRuntime,
+  artifactRoot: string,
+  artifactGroup: string,
+  durationSeconds: number,
+  sampleIntervalNs: number,
+  signal?: AbortSignal,
+): Promise<AndroidBtraceDiagnostic> {
+  const traceRelative = path.join("btrace", artifactGroup, variant.id, "sample-1.pb");
+  const traceAbsolute = path.join(artifactRoot, traceRelative);
+  await ensureDir(path.dirname(traceAbsolute));
+
+  await assertBtraceCompatibleDevice(pi, serial, signal);
+  const jar = await ensureBtraceJar(pi, signal);
+
+  const portFile = `/storage/emulated/0/Android/data/${variant.packageName}/files/rhea-port`;
+  await adb(pi, serial, ["logcat", "-c"], signal, 30_000).catch(() => undefined);
+  await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000).catch(() => undefined);
+  await adb(pi, serial, ["shell", "rm", "-rf", portFile], signal, 30_000).catch(() => undefined);
+  await adb(pi, serial, ["shell", "setprop", "debug.rhea3.startWhenAppLaunch", "1"], signal, 30_000);
+  await adb(pi, serial, ["shell", "setprop", "debug.rhea3.waitTraceTimeout", "60"], signal, 30_000);
+
+  try {
+    await adb(pi, serial, ["shell", "am", "start", "-W", "-n", `${variant.packageName}/io.sentry.autoresearch.androidinit.MainActivity`], signal, 60_000);
+    await sleep(5_000);
+
+    const cmd = [
+      `ANDROID_SERIAL=${shellQuote(serial)}`,
+      "java",
+      "-jar", shellQuote(jar),
+      "-a", shellQuote(variant.packageName),
+      "-t", String(durationSeconds),
+      "-waitTraceTimeout", "60",
+      "-sampleInterval", String(sampleIntervalNs),
+      "-o", shellQuote(traceAbsolute),
+      "sched",
+    ].join(" ");
+    const result = await pi.exec("bash", ["-lc", cmd], { signal, timeout: (durationSeconds + 90) * 1000 });
+    if (result.code !== 0) {
+      throw new Error(`btrace capture failed for ${variant.id}\n${truncateText(`${result.stdout ?? ""}\n${result.stderr ?? ""}`, 4000)}`);
+    }
+    const stat = await fsp.stat(traceAbsolute).catch(() => null);
+    if (!stat || stat.size === 0) throw new Error(`btrace did not write a trace file for ${variant.id}: ${traceAbsolute}`);
+    return {
+      ok: true,
+      durationSeconds,
+      sampleIntervalNs,
+      trace: { relativePath: traceRelative, absolutePath: traceAbsolute },
+      rawOutput: result.stdout ?? "",
+    };
+  } finally {
+    await adb(pi, serial, ["shell", "setprop", "debug.rhea3.startWhenAppLaunch", "0"], signal, 30_000).catch(() => undefined);
+    await adb(pi, serial, ["shell", "setprop", "debug.rhea3.waitTraceTimeout", "0"], signal, 30_000).catch(() => undefined);
+    await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000).catch(() => undefined);
+  }
+}
+
 function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+async function attachBtraceDiagnostics(
+  pi: ExtensionAPI,
+  root: string,
+  config: RunConfig,
+  harnessDir: string,
+  mavenRepo: string,
+  sentryVersion: string,
+  dsn: string,
+  serial: string,
+  artifactRoot: string,
+  artifactGroup: string,
+  variants: AndroidVariantResult[],
+  signal?: AbortSignal,
+  onUpdate?: (update: any) => void,
+): Promise<void> {
+  if (config.androidBtraceEnabled === false) return;
+
+  const durationSeconds = Math.max(1, Math.floor(config.androidBtraceDurationSeconds ?? BTRACE_DEFAULT_DURATION_SECONDS));
+  const sampleIntervalNs = Math.max(1, Math.floor(config.androidBtraceSampleIntervalNs ?? BTRACE_DEFAULT_SAMPLE_INTERVAL_NS));
+  const failed = (error: any): AndroidBtraceDiagnostic => ({
+    ok: false,
+    durationSeconds,
+    sampleIntervalNs,
+    error: error?.message || String(error),
+  });
+
+  try {
+    onUpdate?.({ content: [{ type: "text", text: "Building btrace diagnostic Android harness (diagnostic-only, not used for scoring)" }] });
+    await buildHarness(pi, root, harnessDir, mavenRepo, sentryVersion, dsn, signal, true);
+    await installApks(pi, serial, harnessDir, signal);
+  } catch (error: any) {
+    const diagnostic = failed(error);
+    for (const variant of variants) variant.btrace = diagnostic;
+    return;
+  }
+
+  for (const variantResult of variants) {
+    const variant = VARIANTS.find((item) => item.id === variantResult.id);
+    if (!variant) continue;
+    onUpdate?.({ content: [{ type: "text", text: `Capturing btrace diagnostic trace for ${variant.name}` }] });
+    try {
+      variantResult.btrace = await runVariantBtraceDiagnostic(pi, serial, variant, artifactRoot, artifactGroup, durationSeconds, sampleIntervalNs, signal);
+    } catch (error: any) {
+      variantResult.btrace = failed(error);
+    }
+  }
 }
 
 export async function installAndroidHarness(root: string, config: RunConfig, scenario: ScenarioDefinition): Promise<void> {
@@ -291,6 +437,8 @@ export async function runAndroidBenchmark(
         samples: variantSamples,
       });
     }
+
+    await attachBtraceDiagnostics(pi, root, config, harnessDir, mavenRepo, sentryVersion, dsn, serial, artifactRoot, artifactGroup, variants, signal, onUpdate);
 
     const totalDurationMs = variants.reduce((sum, variant) => sum + variant.medianDurationMs, 0);
     const benchmarkSamples: BenchmarkSample[] = [{ allocatedBytes: totalDurationMs, gcCount: 0, gcTimeMs: 0, cpuTimeMs: totalDurationMs, wallTimeMs: totalDurationMs }];

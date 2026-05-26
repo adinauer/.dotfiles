@@ -12,6 +12,14 @@ public final class AutoProviderApplication extends Application {
 
   @Override
   protected void attachBaseContext(Context base) {
+    if (BuildConfig.AUTORESEARCH_ENABLE_BTRACE) {
+      super.attachBaseContext(base);
+      BtraceSupport.initialize(base);
+      attachBaseContextNs = SystemClock.elapsedRealtimeNanos();
+      Trace.beginSection("autoresearch.auto-provider.init-path");
+      return;
+    }
+
     attachBaseContextNs = SystemClock.elapsedRealtimeNanos();
     Trace.beginSection("autoresearch.auto-provider.init-path");
     super.attachBaseContext(base);
