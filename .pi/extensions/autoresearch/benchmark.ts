@@ -6,6 +6,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   type BenchmarkResult,
   type BenchmarkSample,
+  type JvmVariantResult,
   type RelaySummary,
   type RunConfig,
   ensureDir,
@@ -133,6 +134,7 @@ allprojects { p ->
         systemProperty 'autoresearch.relay.port', p.findProperty('autoresearchRelayPort') ?: '0'
         systemProperty 'autoresearch.samples', p.findProperty('autoresearchSamples') ?: '5'
         systemProperty 'autoresearch.warmups', p.findProperty('autoresearchWarmups') ?: '1'
+        systemProperty 'autoresearch.performance.enabled', p.findProperty('autoresearchPerformanceEnabled') ?: 'true'
       }
     }
   }
@@ -166,17 +168,47 @@ function parseGradleBenchmarkJson(output: string): { samples: BenchmarkSample[];
   return { samples: parsed.samples, median: parsed.median };
 }
 
-export async function runBenchmark(
+const JVM_VARIANTS: Array<{ id: string; name: string; performanceEnabled: boolean }> = [
+  { id: "performance-disabled", name: "Performance disabled", performanceEnabled: false },
+  { id: "performance-enabled", name: "Performance enabled", performanceEnabled: true },
+];
+
+function sumBenchmarkSamples(samples: BenchmarkSample[]): BenchmarkSample {
+  return samples.reduce<BenchmarkSample>((sum, sample) => ({
+    allocatedBytes: sum.allocatedBytes + sample.allocatedBytes,
+    gcCount: sum.gcCount + sample.gcCount,
+    gcTimeMs: sum.gcTimeMs + sample.gcTimeMs,
+    cpuTimeMs: sum.cpuTimeMs + sample.cpuTimeMs,
+    wallTimeMs: sum.wallTimeMs + sample.wallTimeMs,
+  }), { allocatedBytes: 0, gcCount: 0, gcTimeMs: 0, cpuTimeMs: 0, wallTimeMs: 0 });
+}
+
+function aggregateVariantSamples(variants: JvmVariantResult[]): BenchmarkSample[] {
+  const count = Math.min(...variants.map((variant) => variant.samples.length));
+  if (!Number.isFinite(count) || count <= 0) return [];
+  return Array.from({ length: count }, (_, index) => sumBenchmarkSamples(variants.map((variant) => variant.samples[index]!)));
+}
+
+function aggregateRelaySummaries(variants: JvmVariantResult[]): RelaySummary {
+  const itemTypes: Record<string, number> = {};
+  let envelopes = 0;
+  for (const variant of variants) {
+    envelopes += variant.relay.envelopes;
+    for (const [type, count] of Object.entries(variant.relay.itemTypes)) itemTypes[type] = (itemTypes[type] ?? 0) + count;
+  }
+  return { envelopes, itemTypes: sortedItemTypes(itemTypes) };
+}
+
+async function runBenchmarkVariant(
   pi: ExtensionAPI,
   root: string,
   config: RunConfig,
-  kind: "baseline" | "candidate",
+  variant: { id: string; name: string; performanceEnabled: boolean },
   signal?: AbortSignal,
   onUpdate?: (update: any) => void,
-): Promise<BenchmarkResult> {
-  await installBenchmarkHarness(root);
+): Promise<JvmVariantResult> {
   const relay = await startFakeRelay();
-  onUpdate?.({ content: [{ type: "text", text: `Fake Relay listening on 127.0.0.1:${relay.port}` }] });
+  onUpdate?.({ content: [{ type: "text", text: `Fake Relay for ${variant.name} listening on 127.0.0.1:${relay.port}` }] });
 
   try {
     const gradleScript = path.join(root, ".autoresearch", "benchmark", "autoresearch.gradle");
@@ -187,6 +219,7 @@ export async function runBenchmark(
       `-PautoresearchRelayPort=${relay.port}`,
       `-PautoresearchSamples=${config.samples}`,
       `-PautoresearchWarmups=${config.warmups}`,
+      `-PautoresearchPerformanceEnabled=${variant.performanceEnabled ? "true" : "false"}`,
       "--no-daemon",
       "--console=plain",
       "-q",
@@ -195,13 +228,45 @@ export async function runBenchmark(
     const result = await pi.exec("bash", ["-lc", `cd ${shellQuote(root)} && ${cmd}`], { signal, timeout: 20 * 60 * 1000 });
     const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
     if (result.code !== 0) {
-      throw new Error(`Gradle benchmark failed with exit ${result.code}\n${truncateText(output)}`);
+      throw new Error(`${variant.name} Gradle benchmark failed with exit ${result.code}\n${truncateText(output)}`);
     }
 
     const parsed = parseGradleBenchmarkJson(output);
-    const commitSha = await currentCommit(pi, root, signal);
     const samples = parsed.samples;
-    const metrics = parsed.median ?? summarizeSamples(samples);
+    return {
+      id: variant.id,
+      name: variant.name,
+      performanceEnabled: variant.performanceEnabled,
+      metrics: parsed.median ?? summarizeSamples(samples),
+      samples,
+      relay: relay.summary(),
+      rawOutput: truncateText(output, 6000),
+    };
+  } finally {
+    await relay.close().catch(() => {});
+  }
+}
+
+export async function runBenchmark(
+  pi: ExtensionAPI,
+  root: string,
+  config: RunConfig,
+  kind: "baseline" | "candidate",
+  signal?: AbortSignal,
+  onUpdate?: (update: any) => void,
+): Promise<BenchmarkResult> {
+  await installBenchmarkHarness(root);
+
+  try {
+    const variants: JvmVariantResult[] = [];
+    for (const variant of JVM_VARIANTS) {
+      onUpdate?.({ content: [{ type: "text", text: `Running JVM benchmark variant: ${variant.name}` }] });
+      variants.push(await runBenchmarkVariant(pi, root, config, variant, signal, onUpdate));
+    }
+
+    const commitSha = await currentCommit(pi, root, signal);
+    const samples = aggregateVariantSamples(variants);
+    const metrics = samples.length ? summarizeSamples(samples) : sumBenchmarkSamples(variants.map((variant) => variant.metrics));
 
     return {
       ok: true,
@@ -211,8 +276,9 @@ export async function runBenchmark(
       commitSha,
       metrics,
       samples,
-      relay: relay.summary(),
-      rawOutput: truncateText(output, 6000),
+      relay: aggregateRelaySummaries(variants),
+      rawOutput: truncateText(variants.map((variant) => `AUTORESEARCH_VARIANT=${variant.id}\n${variant.rawOutput ?? ""}`).join("\n"), 12000),
+      jvm: { variants },
     };
   } catch (error: any) {
     const commitSha = await currentCommit(pi, root, signal).catch(() => "unknown");
@@ -224,10 +290,8 @@ export async function runBenchmark(
       commitSha,
       metrics: { allocatedBytes: 0, gcCount: 0, gcTimeMs: 0, cpuTimeMs: 0, wallTimeMs: 0 },
       samples: [],
-      relay: relay.summary(),
+      relay: { envelopes: 0, itemTypes: {} },
       error: error?.message || String(error),
     };
-  } finally {
-    await relay.close().catch(() => {});
   }
 }

@@ -106,6 +106,20 @@ export interface AndroidBenchmarkDetails {
   variants: AndroidVariantResult[];
 }
 
+export interface JvmVariantResult {
+  id: string;
+  name: string;
+  performanceEnabled: boolean;
+  metrics: BenchmarkSample;
+  samples: BenchmarkSample[];
+  relay: RelaySummary;
+  rawOutput?: string;
+}
+
+export interface JvmBenchmarkDetails {
+  variants: JvmVariantResult[];
+}
+
 export interface BenchmarkResult {
   ok: boolean;
   kind: "baseline" | "candidate";
@@ -118,6 +132,7 @@ export interface BenchmarkResult {
   rawOutput?: string;
   error?: string;
   android?: AndroidBenchmarkDetails;
+  jvm?: JvmBenchmarkDetails;
 }
 
 export interface BestState extends BenchmarkResult {
@@ -272,6 +287,10 @@ function androidVariantMap(result: BenchmarkResult): Map<string, AndroidVariantR
   return new Map((result.android?.variants ?? []).map((variant) => [variant.id, variant]));
 }
 
+function jvmVariantMap(result: BenchmarkResult): Map<string, JvmVariantResult> {
+  return new Map((result.jvm?.variants ?? []).map((variant) => [variant.id, variant]));
+}
+
 function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number): Comparison {
   const reasons: string[] = [];
   if (!candidate.ok) reasons.push(candidate.error || "candidate did not produce valid Android metrics");
@@ -322,9 +341,88 @@ function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult,
   };
 }
 
+function compareJvmResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number): Comparison {
+  const reasons: string[] = [];
+  if (!candidate.ok) reasons.push(candidate.error || "candidate did not produce valid JVM metrics");
+
+  const candidateVariants = jvmVariantMap(candidate);
+  const bestVariants = jvmVariantMap(best);
+  const baselineVariants = jvmVariantMap(baseline);
+  const variantIds = [...baselineVariants.keys()];
+
+  let improvedAny = false;
+  let regressed = false;
+  let envelopeEquivalent = candidate.ok;
+  const allocationDeltas: number[] = [];
+  const gcTimeDeltas: number[] = [];
+  const gcCountDeltas: number[] = [];
+  const cpuDeltas: number[] = [];
+  const wallDeltas: number[] = [];
+
+  for (const id of variantIds) {
+    const candidateVariant = candidateVariants.get(id);
+    const bestVariant = bestVariants.get(id);
+    const baselineVariant = baselineVariants.get(id);
+    if (!candidateVariant || !bestVariant || !baselineVariant) {
+      reasons.push(`missing JVM variant measurement: ${id}`);
+      regressed = true;
+      envelopeEquivalent = false;
+      continue;
+    }
+
+    const variantEnvelopeEquivalent = sameItemTypes(candidateVariant.relay, baselineVariant.relay);
+    if (!variantEnvelopeEquivalent) {
+      envelopeEquivalent = false;
+      reasons.push(`${candidateVariant.name} fake Relay envelope count or item types differ from baseline`);
+    }
+
+    const allocationDelta = pct(candidateVariant.metrics.allocatedBytes, bestVariant.metrics.allocatedBytes);
+    const gcTimeDelta = pct(candidateVariant.metrics.gcTimeMs, bestVariant.metrics.gcTimeMs);
+    const gcCountDelta = pct(candidateVariant.metrics.gcCount, bestVariant.metrics.gcCount);
+    const cpuDelta = pct(candidateVariant.metrics.cpuTimeMs, bestVariant.metrics.cpuTimeMs);
+    const wallDelta = pct(candidateVariant.metrics.wallTimeMs, bestVariant.metrics.wallTimeMs);
+    if (allocationDelta != null) allocationDeltas.push(allocationDelta);
+    if (gcTimeDelta != null) gcTimeDeltas.push(gcTimeDelta);
+    if (gcCountDelta != null) gcCountDeltas.push(gcCountDelta);
+    if (cpuDelta != null) cpuDeltas.push(cpuDelta);
+    if (wallDelta != null) wallDeltas.push(wallDelta);
+
+    if ((cpuDelta != null && cpuDelta > threshold * 100) || (wallDelta != null && wallDelta > threshold * 100)) {
+      regressed = true;
+      reasons.push(`${candidateVariant.name} CPU or wall time regressed beyond ${(threshold * 100).toFixed(1)}% guardrail`);
+    }
+
+    const allocatedBetter = candidateVariant.metrics.allocatedBytes < bestVariant.metrics.allocatedBytes;
+    const gcBetter = candidateVariant.metrics.gcCount < bestVariant.metrics.gcCount || candidateVariant.metrics.gcTimeMs < bestVariant.metrics.gcTimeMs;
+    const allocationEqual = candidateVariant.metrics.allocatedBytes === bestVariant.metrics.allocatedBytes;
+    if (allocatedBetter || (allocationEqual && gcBetter)) improvedAny = true;
+  }
+
+  const average = (values: number[]) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+  const guardrailsPassed = candidate.ok && !regressed;
+  const improved = candidate.ok && envelopeEquivalent && guardrailsPassed && improvedAny;
+  if (!improved && candidate.ok && reasons.length === 0) reasons.push("candidate did not improve allocation/GC score over current best JVM variant");
+
+  return {
+    valid: candidate.ok && envelopeEquivalent && variantIds.length > 0 && !variantIds.some((id) => !candidateVariants.has(id)),
+    improved,
+    guardrailsPassed,
+    envelopeEquivalent,
+    allocationDeltaPct: average(allocationDeltas),
+    gcTimeDeltaPct: average(gcTimeDeltas),
+    gcCountDeltaPct: average(gcCountDeltas),
+    cpuDeltaPct: average(cpuDeltas),
+    wallDeltaPct: average(wallDeltas),
+    reasons,
+  };
+}
+
 export function compareResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number): Comparison {
   if (candidate.android || best.android || baseline.android) {
     return compareAndroidResult(candidate, best, baseline, threshold);
+  }
+  if (candidate.jvm || best.jvm || baseline.jvm) {
+    return compareJvmResult(candidate, best, baseline, threshold);
   }
 
   const reasons: string[] = [];
@@ -371,6 +469,11 @@ export function formatMetricSummary(result: BenchmarkResult): string {
     return result.android.variants
       .map((variant) => `${variant.id}=${variant.medianDurationMs.toFixed(1)}ms`)
       .join("  ") || "android=no variants";
+  }
+  if (result.jvm) {
+    return result.jvm.variants
+      .map((variant) => `${variant.id} alloc=${Math.round(variant.metrics.allocatedBytes).toLocaleString()}B cpu=${variant.metrics.cpuTimeMs.toFixed(1)}ms wall=${variant.metrics.wallTimeMs.toFixed(1)}ms`)
+      .join("  ") || "jvm=no variants";
   }
   const m = result.metrics;
   return [

@@ -465,7 +465,7 @@ async function writeRunReadme(config: RunConfig, baseline: BenchmarkResult): Pro
   const isAndroid = config.runnerType === "android-init-perfetto";
   const objective = isAndroid
     ? "Reduce Android app startup overhead from adding Sentry. Manual cold startup and auto-provider cold startup are co-primary and both are scored from Perfetto `android_startups` metrics. Harness app-startup slices and direct `SentryAndroid.init` timing are diagnostic only. A separate btrace diagnostic trace is captured after scored samples for method-level analysis only. Do not add production SDK trace hooks for measurement."
-    : "Reduce JVM/core Sentry Java SDK allocation and GC overhead for the mixed workload in this worktree. CPU and wall time are guardrails, not the primary score. Do not optimize Android or Spring Boot for this v1 run.";
+    : "Reduce JVM/core Sentry Java SDK allocation and GC overhead for the mixed workload in this worktree. The scenario measures both performance-disabled and performance-enabled variants. CPU and wall time are guardrails, not the primary score. Do not optimize Android or Spring Boot for this v1 run.";
   const workflowStep = isAndroid
     ? "The tool commits each attempt on its own branch, then switches to a fresh branch at the baseline for the next attempt. Keep decisions follow a Pareto policy across both Android variants."
     : "The tool commits each attempt on its own branch, then switches to a fresh branch at the baseline for the next attempt.";
@@ -640,7 +640,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
     const referenceContext = formatReferenceRunContext(config?.referenceRuns ?? []);
     const scenarioLine = config?.runnerType === "android-init-perfetto"
       ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
-      : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload.";
+      : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured.";
     return {
       systemPrompt: `${event.systemPrompt}\n\n# Autoresearch Run Context\nYou are in an autoresearch worktree. ${scenarioLine} Read autoresearch.md, modify SDK code only, then use run_experiment and log_experiment for each candidate. Each candidate must be an independent patch against baseline ${config?.baselineSha ?? "unknown"}; do not stack changes on top of previous winners. log_experiment commits every attempt on its own branch, then switches to a fresh baseline branch for the next attempt. Current run: ${config?.runId ?? "unknown"}. Experiments: ${count}/${config?.batchLimit ?? "?"}. Next attempt ID: ${nextAttemptId}. Current best standalone candidate: ${best ? formatMetricSummary(best) : "unknown"}.\n\nReferenced previous attempts to avoid repeating:\n${referenceContext}\n\nFocus on new optimization ideas that are not already represented above. Stop and summarize when log_experiment reports batch completion.`,
     };

@@ -30,12 +30,13 @@ public final class BenchmarkMain {
     int samples = Integer.parseInt(System.getProperty("autoresearch.samples", "5"));
     int warmups = Integer.parseInt(System.getProperty("autoresearch.warmups", "1"));
     int port = Integer.parseInt(System.getProperty("autoresearch.relay.port", "0"));
+    boolean performanceEnabled = Boolean.parseBoolean(System.getProperty("autoresearch.performance.enabled", "true"));
     if (port <= 0) throw new IllegalArgumentException("autoresearch.relay.port is required");
 
     enableAllocationCounters();
 
     for (int i = 0; i < warmups; i++) {
-      runMeasuredWorkload(port, -1 - i);
+      runMeasuredWorkload(port, -1 - i, performanceEnabled);
       System.gc();
       Thread.sleep(100L);
     }
@@ -44,13 +45,13 @@ public final class BenchmarkMain {
     for (int i = 0; i < samples; i++) {
       System.gc();
       Thread.sleep(100L);
-      results.add(runMeasuredWorkload(port, i));
+      results.add(runMeasuredWorkload(port, i, performanceEnabled));
     }
 
     System.out.println("AUTORESEARCH_RESULT_JSON=" + toJson(results));
   }
 
-  private static Sample runMeasuredWorkload(int port, int iteration) {
+  private static Sample runMeasuredWorkload(int port, int iteration, boolean performanceEnabled) {
     Sample before = snapshot();
     long startWall = System.nanoTime();
 
@@ -58,35 +59,47 @@ public final class BenchmarkMain {
       options.setDsn("http://public:secret@127.0.0.1:" + port + "/1");
       options.setDebug(false);
       options.setEnableExternalConfiguration(false);
-      options.setTracesSampleRate(1.0);
+      if (performanceEnabled) {
+        options.setTracesSampleRate(1.0);
+      }
       options.getLogs().setEnabled(true);
       options.setRelease("autoresearch@" + iteration);
       options.setEnvironment("benchmark");
       options.setMaxBreadcrumbs(100);
     });
 
+    ITransaction tx = Sentry.startTransaction("autoresearch.transaction", "benchmark");
+
+    ISpan breadcrumbsSpan = tx.startChild("autoresearch.breadcrumbs", "breadcrumbs and scope data");
     for (int i = 0; i < 30; i++) {
       Sentry.addBreadcrumb("breadcrumb-" + iteration + "-" + i, "autoresearch");
       Sentry.setTag("tag" + (i % 5), "value-" + iteration + "-" + i);
       Sentry.setExtra("extra" + (i % 5), "payload-" + iteration + "-" + i);
     }
+    breadcrumbsSpan.finish(SpanStatus.OK);
 
+    ISpan eventsSpan = tx.startChild("autoresearch.events", "messages and exceptions");
     for (int i = 0; i < EVENTS_PER_SAMPLE; i++) {
       Sentry.captureMessage("autoresearch message " + iteration + " / " + i, SentryLevel.INFO);
       Sentry.captureException(new IllegalStateException("autoresearch exception " + iteration + " / " + i));
     }
+    eventsSpan.finish(SpanStatus.OK);
 
-    ITransaction tx = Sentry.startTransaction("autoresearch.transaction", "benchmark");
+    ISpan childWorkSpan = tx.startChild("autoresearch.child-work", "nested child spans");
     for (int i = 0; i < 8; i++) {
-      ISpan span = tx.startChild("autoresearch.child", "child " + i);
+      ISpan span = childWorkSpan.startChild("autoresearch.child", "child " + i);
       Sentry.captureMessage("span message " + iteration + " / " + i, SentryLevel.WARNING);
       span.finish(SpanStatus.OK);
     }
-    tx.finish(SpanStatus.OK);
+    childWorkSpan.finish(SpanStatus.OK);
 
+    ISpan logsSpan = tx.startChild("autoresearch.logs", "structured logs");
     for (int i = 0; i < LOGS_PER_SAMPLE; i++) {
       Sentry.logger().info("autoresearch log %s %s", String.valueOf(iteration), String.valueOf(i));
     }
+    logsSpan.finish(SpanStatus.OK);
+
+    tx.finish(SpanStatus.OK);
 
     Sentry.flush(FLUSH_TIMEOUT_MS);
     Sample after = snapshot();
