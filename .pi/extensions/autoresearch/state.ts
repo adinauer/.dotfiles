@@ -306,7 +306,7 @@ function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult,
   const envelopeEquivalent = candidate.ok;
   const guardrailsPassed = candidate.ok && !regressed;
   const improved = candidate.ok && improvedAny && !regressed;
-  if (!improved && candidate.ok && reasons.length === 0) reasons.push("candidate did not improve any co-primary Android init variant");
+  if (!improved && candidate.ok && reasons.length === 0) reasons.push("candidate did not improve any co-primary Android startup variant");
 
   return {
     valid: candidate.ok && variantIds.length > 0 && !variantIds.some((id) => !candidateVariants.has(id)),

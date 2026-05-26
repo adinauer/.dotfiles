@@ -38,7 +38,7 @@ const VARIANTS: VariantRuntime[] = [
   {
     id: "manual-cold-start",
     name: "Manual cold start",
-    metricName: "main-thread SentryAndroid.init duration",
+    metricName: "attachBaseContext to first pre-draw",
     packageName: "io.sentry.autoresearch.androidinit.manual",
     assembleTask: ":app:assembleManualDebug",
     apkPath: "app/build/outputs/apk/manual/debug/app-manual-debug.apk",
@@ -46,7 +46,7 @@ const VARIANTS: VariantRuntime[] = [
   {
     id: "auto-provider-cold-start",
     name: "Auto-provider cold start",
-    metricName: "provider/init-path duration",
+    metricName: "attachBaseContext to first pre-draw",
     packageName: "io.sentry.autoresearch.androidinit.autoprovider",
     assembleTask: ":app:assembleAutoProviderDebug",
     apkPath: "app/build/outputs/apk/autoProvider/debug/app-autoProvider-debug.apk",
