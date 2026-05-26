@@ -28,9 +28,11 @@ interface VariantRuntime {
   packageName: string;
   assembleTask: string;
   apkPath: string;
+  startupTraceSection: string;
 }
 
 const BTRACE_JAR_URL = "https://repo1.maven.org/maven2/com/bytedance/btrace/rhea-trace-processor/3.0.0/rhea-trace-processor-3.0.0.jar";
+const TRACE_PROCESSOR_URL = "https://get.perfetto.dev/trace_processor";
 const BTRACE_DEFAULT_DURATION_SECONDS = 8;
 const BTRACE_DEFAULT_SAMPLE_INTERVAL_NS = 1_000_000;
 
@@ -38,18 +40,20 @@ const VARIANTS: VariantRuntime[] = [
   {
     id: "manual-cold-start",
     name: "Manual cold start",
-    metricName: "attachBaseContext to first pre-draw",
+    metricName: "Perfetto android_startups duration",
     packageName: "io.sentry.autoresearch.androidinit.manual",
     assembleTask: ":app:assembleManualDebug",
     apkPath: "app/build/outputs/apk/manual/debug/app-manual-debug.apk",
+    startupTraceSection: "autoresearch.manual.app-startup",
   },
   {
     id: "auto-provider-cold-start",
     name: "Auto-provider cold start",
-    metricName: "attachBaseContext to first pre-draw",
+    metricName: "Perfetto android_startups duration",
     packageName: "io.sentry.autoresearch.androidinit.autoprovider",
     assembleTask: ":app:assembleAutoProviderDebug",
     apkPath: "app/build/outputs/apk/autoProvider/debug/app-autoProvider-debug.apk",
+    startupTraceSection: "autoresearch.auto-provider.app-startup",
   },
 ];
 
@@ -163,6 +167,75 @@ async function installApks(pi: ExtensionAPI, serial: string, harnessDir: string,
   }
 }
 
+async function ensureTraceProcessor(pi: ExtensionAPI, signal?: AbortSignal): Promise<string> {
+  const dir = expandHome("~/.cache/pi-autoresearch/perfetto");
+  const binary = path.join(dir, "trace_processor");
+  try {
+    const stat = await fsp.stat(binary);
+    if (stat.size > 4096) return binary;
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+
+  await ensureDir(dir);
+  const tmp = `${binary}.tmp-${process.pid}-${Date.now()}`;
+  const result = await pi.exec("curl", ["-sSL", "--fail", TRACE_PROCESSOR_URL, "-o", tmp], { signal, timeout: 5 * 60 * 1000 });
+  if (result.code !== 0) {
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    throw new Error(`Downloading trace_processor failed\n${truncateText(result.stderr || result.stdout || "", 4000)}`);
+  }
+  const stat = await fsp.stat(tmp);
+  if (stat.size <= 4096) {
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    throw new Error(`Downloaded trace_processor is unexpectedly small (${stat.size} bytes)`);
+  }
+  await fsp.chmod(tmp, 0o755);
+  await fsp.rename(tmp, binary);
+  return binary;
+}
+
+async function queryPerfettoStartupDuration(
+  pi: ExtensionAPI,
+  tracePath: string,
+  packageName: string,
+  traceSection: string,
+  signal?: AbortSignal,
+): Promise<{ durationMs: number; rawOutput: string }> {
+  const traceProcessor = await ensureTraceProcessor(pi, signal);
+  const escapedPackage = packageName.replace(/'/g, "''");
+  const escapedTraceSection = traceSection.replace(/'/g, "''");
+  const query = `
+include perfetto module android.startup.startups;
+with startup as (
+  select dur / 1000000.0 as duration_ms
+  from android_startups
+  where package = '${escapedPackage}' and dur > 0
+  order by ts desc
+  limit 1
+), app_slice as (
+  select dur / 1000000.0 as duration_ms
+  from slice
+  where name = '${escapedTraceSection}' and dur > 0
+  order by dur desc
+  limit 1
+)
+select
+  'AUTORESEARCH_PERFETTO_METRIC=' || printf('%.6f', startup.duration_ms) as startup_metric,
+  'AUTORESEARCH_PERFETTO_APP_SLICE=' || printf('%.6f', app_slice.duration_ms) as app_slice_metric
+from startup left join app_slice on true;
+`.trim();
+  const result = await pi.exec(traceProcessor, ["query", tracePath, query], { signal, timeout: 2 * 60 * 1000 });
+  const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+  if (result.code !== 0) {
+    throw new Error(`trace_processor failed for ${packageName}\n${truncateText(output, 4000)}`);
+  }
+  const match = output.match(/AUTORESEARCH_PERFETTO_METRIC=([0-9]+(?:\.[0-9]+)?)/);
+  if (!match) {
+    throw new Error(`Perfetto trace did not contain an android_startups duration for ${packageName}\n${truncateText(output, 4000)}`);
+  }
+  return { durationMs: Number(match[1]), rawOutput: output };
+}
+
 async function ensureBtraceJar(pi: ExtensionAPI, signal?: AbortSignal): Promise<string> {
   const dir = expandHome("~/.cache/pi-autoresearch/btrace");
   const jar = path.join(dir, "rhea-trace-shell-3.0.0.jar");
@@ -260,7 +333,14 @@ async function runVariantSample(
   await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
   await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000).catch(() => undefined);
 
-  return { durationMs: parsed.durationMs, metricName: parsed.metricName, traceRelative, traceAbsolute, raw: parsed.raw };
+  const perfettoMetric = await queryPerfettoStartupDuration(pi, traceAbsolute, variant.packageName, variant.startupTraceSection, signal);
+  return {
+    durationMs: perfettoMetric.durationMs,
+    metricName: "Perfetto android_startups duration",
+    traceRelative,
+    traceAbsolute,
+    raw: `${parsed.raw}\n${perfettoMetric.rawOutput}`,
+  };
 }
 
 async function runVariantBtraceDiagnostic(

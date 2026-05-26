@@ -1,20 +1,20 @@
 {
   "id": "android-init",
   "name": "Android Sentry startup impact",
-  "description": "Android cold-start scenario measuring app startup from Application.attachBaseContext to first pre-draw for manual SentryAndroid.init and auto-provider initialization with Perfetto traces on a connected device or emulator.",
+  "description": "Android cold-start scenario scored from Perfetto android_startups metrics for manual SentryAndroid.init and auto-provider initialization on a connected device or emulator.",
   "runnerType": "android-init-perfetto",
   "regressionTolerance": 0.05,
   "variants": [
     {
       "id": "manual-cold-start",
       "name": "Manual cold start",
-      "metricName": "attachBaseContext to first pre-draw",
+      "metricName": "Perfetto android_startups duration",
       "resetPolicy": "force-stop"
     },
     {
       "id": "auto-provider-cold-start",
       "name": "Auto-provider cold start",
-      "metricName": "attachBaseContext to first pre-draw",
+      "metricName": "Perfetto android_startups duration",
       "resetPolicy": "force-stop"
     }
   ]
