@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Wrapper: opens picker popup, then opens the selected popup
+pane_path="${1:-$(tmux display-message -p '#{pane_current_path}' 2>/dev/null || pwd)}"
+parent_pane="${2:-$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)}"
+
 rm -f /tmp/tmux-popup-choice
-tmux display-popup -E -w 40% -h 40% -d "$1" "$HOME/.local/bin/tmux-popup-picker" || true
+tmux display-popup -E -w 40% -h 40% -d "$pane_path" \
+  -e "TMUX_POPUP_PARENT_PANE=$parent_pane" \
+  -e "TMUX_POPUP_PARENT_PATH=$pane_path" \
+  "$HOME/.local/bin/tmux-popup-picker" || true
 if [[ -f /tmp/tmux-popup-choice ]]; then
   cmd=$(cat /tmp/tmux-popup-choice)
   rm -f /tmp/tmux-popup-choice

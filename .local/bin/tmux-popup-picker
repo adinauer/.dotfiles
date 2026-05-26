@@ -3,8 +3,15 @@
 # Outputs the selected tmux command to /tmp/tmux-popup-choice
 set -euo pipefail
 
-PANE_PATH="$(tmux display-message -p '#{pane_current_path}' 2>/dev/null || pwd)"
-WINDOW_NAME="$(tmux display-message -p '#{window_name}' 2>/dev/null || true)"
+PARENT_PANE="${TMUX_POPUP_PARENT_PANE:-}"
+TARGET_ARGS=()
+if [[ -n "$PARENT_PANE" ]]; then
+  TARGET_ARGS=(-t "$PARENT_PANE")
+fi
+
+PANE_PATH="$(tmux display-message "${TARGET_ARGS[@]}" -p '#{pane_current_path}' 2>/dev/null || printf '%s' "${TMUX_POPUP_PARENT_PATH:-$(pwd)}")"
+WINDOW_NAME="$(tmux display-message "${TARGET_ARGS[@]}" -p '#{window_name}' 2>/dev/null || true)"
+Q_PARENT_PANE="$(printf '%q' "$PARENT_PANE")"
 
 items=(
   "List Stack PRs|display-popup -E -w 90% -h 90% -d '$PANE_PATH' '~/.local/bin/mypr --stack --verbose'"
@@ -18,6 +25,7 @@ items=(
   "Working Times Today|display-popup -E -w 60% -h 40% '~/.local/bin/timetrack-today-popup'"
   "Todo Capture|display-popup -E -w 80% -h 60% '~/.local/bin/todo-capture $WINDOW_NAME'"
   "Brag Capture|display-popup -E -w 80% -h 80% '~/.local/bin/brag-capture'"
+  "Fork Pi Session|run-shell '~/.local/bin/tmux-pi-fork-current $Q_PARENT_PANE'"
   "Hunk Diff|display-popup -E -w 80% -h 80% -d '$PANE_PATH' 'hunk diff'"
   "Toggle Mouse|run-shell '~/.local/bin/tmux-toggle-mouse'"
   "Open in GitHub Desktop|run-shell \"open -a 'GitHub Desktop' '$PANE_PATH'\""

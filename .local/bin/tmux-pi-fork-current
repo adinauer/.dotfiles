@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+  tmux display-message "Pi fork: $*" 2>/dev/null || printf 'Pi fork: %s\n' "$*" >&2
+  exit 1
+}
+
+session_dir_for_cwd() {
+  python3 - "$1" <<'PY'
+import os
+import sys
+cwd = os.path.abspath(os.path.expanduser(sys.argv[1]))
+safe = "--" + cwd.lstrip("/\\").replace("/", "-").replace("\\", "-").replace(":", "-") + "--"
+print(os.path.join(os.path.expanduser("~/.pi/agent/sessions"), safe))
+PY
+}
+
+header_cwd() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        header = json.loads(f.readline())
+    cwd = header.get("cwd")
+    if cwd:
+        print(cwd)
+except Exception:
+    pass
+PY
+}
+
+target_pane="${1:-${TMUX_POPUP_PARENT_PANE:-${TMUX_PANE:-}}}"
+[[ -n "$target_pane" ]] || fail "no target pane"
+
+tmux display-message -t "$target_pane" -p '#{pane_id}' >/dev/null 2>&1 || fail "target pane not found: $target_pane"
+
+session_name="$(tmux display-message -t "$target_pane" -p '#{session_name}')"
+pane_path="$(tmux display-message -t "$target_pane" -p '#{pane_current_path}')"
+
+session_id="$(tmux capture-pane -p -t "$target_pane" -S -20 2>/dev/null \
+  | grep -Eo '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' \
+  | tail -n 1 || true)"
+
+session_file=""
+if [[ -n "$session_id" ]]; then
+  session_file="$(find "$HOME/.pi/agent/sessions" -name "*_${session_id}.jsonl" -type f -print -quit 2>/dev/null || true)"
+fi
+
+if [[ -z "$session_file" ]]; then
+  session_dir="$(session_dir_for_cwd "$pane_path")"
+  if [[ -d "$session_dir" ]]; then
+    session_file="$(find "$session_dir" -maxdepth 1 -name '*.jsonl' -type f -print0 2>/dev/null \
+      | xargs -0 ls -t 2>/dev/null \
+      | head -n 1 || true)"
+  fi
+fi
+
+[[ -n "$session_file" ]] || fail "could not find a Pi session for pane $target_pane"
+
+if [[ -z "$session_id" ]]; then
+  basename="$(basename "$session_file")"
+  session_id="${basename%.jsonl}"
+  session_id="${session_id##*_}"
+fi
+
+[[ "$session_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || fail "could not determine Pi session ID"
+
+session_cwd="$(header_cwd "$session_file")"
+if [[ -z "$session_cwd" || ! -d "$session_cwd" ]]; then
+  session_cwd="$pane_path"
+fi
+
+window_name="pi fork"
+tmux new-window -t "${session_name}:" -c "$session_cwd" -n "$window_name" "pi --fork $session_id"
