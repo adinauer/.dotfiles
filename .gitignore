@@ -27,3 +27,4 @@
 .pi/agent/q-prompts.json
 /.pi/extensions/autoresearch/scenarios/android-init/harness-template/.gradle
 /.pi/extensions/autoresearch/scenarios/android-init/harness-template/build
+/.pi/extensions/autoresearch/scenarios/android-init/harness-template/app/build

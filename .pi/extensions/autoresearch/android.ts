@@ -29,6 +29,9 @@ interface VariantRuntime {
   assembleTask: string;
   apkPath: string;
   startupTraceSection: string;
+  firstCaptureTraceSection: string;
+  firstCaptureExecutorSubmitTraceSection: string;
+  firstCaptureExecutorTaskTraceSection: string;
 }
 
 const BTRACE_JAR_URL = "https://repo1.maven.org/maven2/com/bytedance/btrace/rhea-trace-processor/3.0.0/rhea-trace-processor-3.0.0.jar";
@@ -45,6 +48,9 @@ const VARIANTS: VariantRuntime[] = [
     assembleTask: ":app:assembleManualDebug",
     apkPath: "app/build/outputs/apk/manual/debug/app-manual-debug.apk",
     startupTraceSection: "autoresearch.manual.app-startup",
+    firstCaptureTraceSection: "autoresearch.manual.first-capture.capture-exception",
+    firstCaptureExecutorSubmitTraceSection: "autoresearch.manual.first-capture.executor-submit-marker",
+    firstCaptureExecutorTaskTraceSection: "autoresearch.manual.first-capture.executor-task",
   },
   {
     id: "auto-provider-cold-start",
@@ -54,6 +60,9 @@ const VARIANTS: VariantRuntime[] = [
     assembleTask: ":app:assembleAutoProviderDebug",
     apkPath: "app/build/outputs/apk/autoProvider/debug/app-autoProvider-debug.apk",
     startupTraceSection: "autoresearch.auto-provider.app-startup",
+    firstCaptureTraceSection: "autoresearch.auto-provider.first-capture.capture-exception",
+    firstCaptureExecutorSubmitTraceSection: "autoresearch.auto-provider.first-capture.executor-submit-marker",
+    firstCaptureExecutorTaskTraceSection: "autoresearch.auto-provider.first-capture.executor-task",
   },
 ];
 
@@ -194,16 +203,18 @@ async function ensureTraceProcessor(pi: ExtensionAPI, signal?: AbortSignal): Pro
   return binary;
 }
 
-async function queryPerfettoStartupDuration(
+async function queryPerfettoMetrics(
   pi: ExtensionAPI,
   tracePath: string,
-  packageName: string,
-  traceSection: string,
+  variant: VariantRuntime,
   signal?: AbortSignal,
-): Promise<{ durationMs: number; rawOutput: string }> {
+): Promise<{ durationMs: number; firstCaptureMs: number; executorAfterCaptureDelayMs: number; rawOutput: string }> {
   const traceProcessor = await ensureTraceProcessor(pi, signal);
-  const escapedPackage = packageName.replace(/'/g, "''");
-  const escapedTraceSection = traceSection.replace(/'/g, "''");
+  const escapedPackage = variant.packageName.replace(/'/g, "''");
+  const escapedStartupTraceSection = variant.startupTraceSection.replace(/'/g, "''");
+  const escapedFirstCaptureTraceSection = variant.firstCaptureTraceSection.replace(/'/g, "''");
+  const escapedExecutorSubmitTraceSection = variant.firstCaptureExecutorSubmitTraceSection.replace(/'/g, "''");
+  const escapedExecutorTaskTraceSection = variant.firstCaptureExecutorTaskTraceSection.replace(/'/g, "''");
   const query = `
 include perfetto module android.startup.startups;
 with startup as (
@@ -215,25 +226,67 @@ with startup as (
 ), app_slice as (
   select dur / 1000000.0 as duration_ms
   from slice
-  where name = '${escapedTraceSection}' and dur > 0
+  where name = '${escapedStartupTraceSection}' and dur > 0
   order by dur desc
   limit 1
+), first_capture as (
+  select dur / 1000000.0 as duration_ms
+  from slice
+  where name = '${escapedFirstCaptureTraceSection}' and dur > 0
+  order by ts desc
+  limit 1
+), executor_submit_marker as (
+  select ts
+  from slice
+  where name = '${escapedExecutorSubmitTraceSection}'
+  order by ts desc
+  limit 1
+), executor_task as (
+  select ts
+  from slice
+  where name = '${escapedExecutorTaskTraceSection}'
+  order by ts desc
+  limit 1
+), executor_delay as (
+  select (executor_task.ts - executor_submit_marker.ts) / 1000000.0 as duration_ms
+  from executor_submit_marker join executor_task on true
+  where executor_task.ts >= executor_submit_marker.ts
 )
-select
-  'AUTORESEARCH_PERFETTO_METRIC=' || printf('%.6f', startup.duration_ms) as startup_metric,
-  'AUTORESEARCH_PERFETTO_APP_SLICE=' || printf('%.6f', app_slice.duration_ms) as app_slice_metric
-from startup left join app_slice on true;
+select 'AUTORESEARCH_PERFETTO_METRIC=' || printf('%.6f', duration_ms) from startup
+union all
+select 'AUTORESEARCH_PERFETTO_APP_SLICE=' || printf('%.6f', duration_ms) from app_slice
+union all
+select 'AUTORESEARCH_PERFETTO_FIRST_CAPTURE=' || printf('%.6f', duration_ms) from first_capture
+union all
+select 'AUTORESEARCH_PERFETTO_EXECUTOR_AFTER_CAPTURE_DELAY=' || printf('%.6f', duration_ms) from executor_delay;
 `.trim();
   const result = await pi.exec(traceProcessor, ["query", tracePath, query], { signal, timeout: 2 * 60 * 1000 });
   const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
   if (result.code !== 0) {
-    throw new Error(`trace_processor failed for ${packageName}\n${truncateText(output, 4000)}`);
+    throw new Error(`trace_processor failed for ${variant.packageName}\n${truncateText(output, 4000)}`);
   }
-  const match = output.match(/AUTORESEARCH_PERFETTO_METRIC=([0-9]+(?:\.[0-9]+)?)/);
-  if (!match) {
-    throw new Error(`Perfetto trace did not contain an android_startups duration for ${packageName}\n${truncateText(output, 4000)}`);
+
+  const startupMatch = output.match(/AUTORESEARCH_PERFETTO_METRIC=([0-9]+(?:\.[0-9]+)?)/);
+  if (!startupMatch) {
+    throw new Error(`Perfetto trace did not contain an android_startups duration for ${variant.packageName}\n${truncateText(output, 4000)}`);
   }
-  return { durationMs: Number(match[1]), rawOutput: output };
+
+  const firstCaptureMatch = output.match(/AUTORESEARCH_PERFETTO_FIRST_CAPTURE=([0-9]+(?:\.[0-9]+)?)/);
+  if (!firstCaptureMatch) {
+    throw new Error(`Perfetto trace did not contain a first capture guard slice for ${variant.packageName}\n${truncateText(output, 4000)}`);
+  }
+
+  const executorDelayMatch = output.match(/AUTORESEARCH_PERFETTO_EXECUTOR_AFTER_CAPTURE_DELAY=([0-9]+(?:\.[0-9]+)?)/);
+  if (!executorDelayMatch) {
+    throw new Error(`Perfetto trace did not contain a first capture executor guard delay for ${variant.packageName}\n${truncateText(output, 4000)}`);
+  }
+
+  return {
+    durationMs: Number(startupMatch[1]),
+    firstCaptureMs: Number(firstCaptureMatch[1]),
+    executorAfterCaptureDelayMs: Number(executorDelayMatch[1]),
+    rawOutput: output,
+  };
 }
 
 async function ensureBtraceJar(pi: ExtensionAPI, signal?: AbortSignal): Promise<string> {
@@ -288,13 +341,71 @@ function parseResultFromLogcat(output: string, expectedVariant: string): { durat
 
 async function waitForResult(pi: ExtensionAPI, serial: string, variantId: string, signal?: AbortSignal): Promise<{ durationMs: number; metricName: string; raw: string }> {
   for (let i = 0; i < 30; i++) {
-    const output = await adbOutput(pi, serial, ["logcat", "-d", "-s", "Autoresearch:I", "*:S"], signal, 30_000);
+    const output = await adbOutput(pi, serial, ["logcat", "-d", "-s", "Autoresearch:V", "*:S"], signal, 30_000);
     const parsed = parseResultFromLogcat(output, variantId);
     if (parsed) return parsed;
     await sleep(500);
   }
-  const output = await adbOutput(pi, serial, ["logcat", "-d", "-s", "Autoresearch:I", "*:S"], signal, 30_000).catch(() => "");
+  const output = await adbOutput(pi, serial, ["logcat", "-d", "-s", "Autoresearch:V", "*:S"], signal, 30_000).catch(() => "");
   throw new Error(`Timed out waiting for ${variantId} AUTORESEARCH_RESULT_JSON. logcat:\n${truncateText(output, 4000)}`);
+}
+
+function parseFirstCaptureResultFromLogcat(output: string, expectedVariant: string): { captureExceptionMs: number; executorAfterCaptureDelayMs: number; raw: string } | null {
+  const lines = output.split(/\r?\n/).filter((line) => line.includes("AUTORESEARCH_FIRST_CAPTURE_RESULT_JSON="));
+  for (const line of lines.reverse()) {
+    const json = line.slice(line.indexOf("AUTORESEARCH_FIRST_CAPTURE_RESULT_JSON=") + "AUTORESEARCH_FIRST_CAPTURE_RESULT_JSON=".length).trim();
+    try {
+      const parsed = JSON.parse(json);
+      if (
+        parsed.variant === expectedVariant &&
+        Number.isFinite(Number(parsed.captureExceptionMs)) &&
+        Number.isFinite(Number(parsed.executorAfterCaptureDelayMs))
+      ) {
+        return {
+          captureExceptionMs: Number(parsed.captureExceptionMs),
+          executorAfterCaptureDelayMs: Number(parsed.executorAfterCaptureDelayMs),
+          raw: line,
+        };
+      }
+    } catch {
+      // Keep scanning older logcat lines.
+    }
+  }
+  return null;
+}
+
+async function triggerFirstCaptureGuard(pi: ExtensionAPI, serial: string, variant: VariantRuntime, signal?: AbortSignal): Promise<void> {
+  await adb(
+    pi,
+    serial,
+    [
+      "shell",
+      "am",
+      "broadcast",
+      "-a",
+      "io.sentry.autoresearch.androidinit.FIRST_CAPTURE_GUARD",
+      "-n",
+      `${variant.packageName}/io.sentry.autoresearch.androidinit.FirstCaptureGuardReceiver`,
+    ],
+    signal,
+    30_000,
+  );
+}
+
+async function waitForFirstCaptureResult(
+  pi: ExtensionAPI,
+  serial: string,
+  variantId: string,
+  signal?: AbortSignal,
+): Promise<{ captureExceptionMs: number; executorAfterCaptureDelayMs: number; raw: string }> {
+  for (let i = 0; i < 30; i++) {
+    const output = await adbOutput(pi, serial, ["logcat", "-d", "-s", "Autoresearch:V", "*:S"], signal, 30_000);
+    const parsed = parseFirstCaptureResultFromLogcat(output, variantId);
+    if (parsed) return parsed;
+    await sleep(500);
+  }
+  const output = await adbOutput(pi, serial, ["logcat", "-d", "-s", "Autoresearch:V", "*:S"], signal, 30_000).catch(() => "");
+  throw new Error(`Timed out waiting for ${variantId} AUTORESEARCH_FIRST_CAPTURE_RESULT_JSON. logcat:\n${truncateText(output, 4000)}`);
 }
 
 function safeArtifactName(value: string): string {
@@ -309,7 +420,7 @@ async function runVariantSample(
   artifactGroup: string,
   sampleIndex: number,
   signal?: AbortSignal,
-): Promise<{ durationMs: number; metricName: string; traceRelative: string; traceAbsolute: string; raw: string }> {
+): Promise<{ durationMs: number; firstCaptureMs: number; executorAfterCaptureDelayMs: number; metricName: string; traceRelative: string; traceAbsolute: string; raw: string }> {
   const sampleName = sampleIndex < 0 ? `warmup-${Math.abs(sampleIndex)}` : `sample-${sampleIndex + 1}`;
   const traceRelative = path.join("traces", artifactGroup, variant.id, `${sampleName}.perfetto-trace`);
   const traceAbsolute = path.join(artifactRoot, traceRelative);
@@ -325,6 +436,8 @@ async function runVariantSample(
 
   await adb(pi, serial, ["shell", "am", "start", "-W", "-n", `${variant.packageName}/io.sentry.autoresearch.androidinit.MainActivity`], signal, 60_000);
   const parsed = await waitForResult(pi, serial, variant.id, signal);
+  await triggerFirstCaptureGuard(pi, serial, variant, signal);
+  const firstCapture = await waitForFirstCaptureResult(pi, serial, variant.id, signal);
   const perfettoResult = await perfetto;
   if (perfettoResult.code !== 0) {
     throw new Error(`Perfetto capture failed for ${variant.id}\n${truncateText(perfettoResult.stderr || perfettoResult.stdout || "", 4000)}`);
@@ -333,13 +446,15 @@ async function runVariantSample(
   await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
   await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000).catch(() => undefined);
 
-  const perfettoMetric = await queryPerfettoStartupDuration(pi, traceAbsolute, variant.packageName, variant.startupTraceSection, signal);
+  const perfettoMetric = await queryPerfettoMetrics(pi, traceAbsolute, variant, signal);
   return {
     durationMs: perfettoMetric.durationMs,
+    firstCaptureMs: perfettoMetric.firstCaptureMs,
+    executorAfterCaptureDelayMs: perfettoMetric.executorAfterCaptureDelayMs,
     metricName: "Perfetto android_startups duration",
     traceRelative,
     traceAbsolute,
-    raw: `${parsed.raw}\n${perfettoMetric.rawOutput}`,
+    raw: `${parsed.raw}\n${firstCapture.raw}\n${perfettoMetric.rawOutput}`,
   };
 }
 
@@ -505,6 +620,8 @@ export async function runAndroidBenchmark(
         rawLines.push(sample.raw);
         variantSamples.push({
           durationMs: sample.durationMs,
+          firstCaptureMs: sample.firstCaptureMs,
+          executorAfterCaptureDelayMs: sample.executorAfterCaptureDelayMs,
           trace: { relativePath: sample.traceRelative, absolutePath: sample.traceAbsolute },
           rawOutput: sample.raw,
         });
@@ -514,6 +631,8 @@ export async function runAndroidBenchmark(
         name: variant.name,
         metricName: variant.metricName,
         medianDurationMs: median(variantSamples.map((sample) => sample.durationMs)),
+        medianFirstCaptureMs: median(variantSamples.map((sample) => sample.firstCaptureMs)),
+        medianExecutorAfterCaptureDelayMs: median(variantSamples.map((sample) => sample.executorAfterCaptureDelayMs)),
         samples: variantSamples,
       });
     }

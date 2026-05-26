@@ -16,6 +16,10 @@
     <meta-data android:name="io.sentry.tombstone.enable" android:value="true" />
     <meta-data android:name="io.sentry.profiling.enable-app-start" android:value="true" />
 
+    <receiver
+      android:name=".FirstCaptureGuardReceiver"
+      android:exported="true" />
+
     <activity
       android:name=".MainActivity"
       android:exported="true">

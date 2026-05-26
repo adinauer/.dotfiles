@@ -76,6 +76,8 @@ export interface AndroidHotspot {
 
 export interface AndroidVariantSample {
   durationMs: number;
+  firstCaptureMs: number;
+  executorAfterCaptureDelayMs: number;
   trace?: ArtifactRef;
   rawOutput?: string;
 }
@@ -94,6 +96,8 @@ export interface AndroidVariantResult {
   name: string;
   metricName: string;
   medianDurationMs: number;
+  medianFirstCaptureMs: number;
+  medianExecutorAfterCaptureDelayMs: number;
   samples: AndroidVariantSample[];
   btrace?: AndroidBtraceDiagnostic;
   hotspots?: AndroidHotspot[];
@@ -291,6 +295,10 @@ function jvmVariantMap(result: BenchmarkResult): Map<string, JvmVariantResult> {
   return new Map((result.jvm?.variants ?? []).map((variant) => [variant.id, variant]));
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
 function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number): Comparison {
   const reasons: string[] = [];
   if (!candidate.ok) reasons.push(candidate.error || "candidate did not produce valid Android metrics");
@@ -317,7 +325,31 @@ function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult,
     if (delta != null && delta < 0) improvedAny = true;
     if (delta != null && delta > threshold * 100) {
       regressed = true;
-      reasons.push(`${candidateVariant.name} regressed by ${delta.toFixed(2)}%, beyond ${(threshold * 100).toFixed(1)}% tolerance`);
+      reasons.push(`${candidateVariant.name} startup regressed by ${delta.toFixed(2)}%, beyond ${(threshold * 100).toFixed(1)}% tolerance`);
+    }
+
+    if (!isFiniteNumber(candidateVariant.medianFirstCaptureMs) || !isFiniteNumber(candidateVariant.medianExecutorAfterCaptureDelayMs)) {
+      regressed = true;
+      reasons.push(`${candidateVariant.name} missing post-start first capture guard metrics`);
+      continue;
+    }
+
+    if (!isFiniteNumber(bestVariant.medianFirstCaptureMs) || !isFiniteNumber(bestVariant.medianExecutorAfterCaptureDelayMs)) {
+      regressed = true;
+      reasons.push(`${bestVariant.name} best run is missing post-start first capture guard metrics`);
+      continue;
+    }
+
+    const firstCaptureDelta = pct(candidateVariant.medianFirstCaptureMs, bestVariant.medianFirstCaptureMs);
+    if (firstCaptureDelta != null && firstCaptureDelta > threshold * 100) {
+      regressed = true;
+      reasons.push(`${candidateVariant.name} first capture guard regressed by ${firstCaptureDelta.toFixed(2)}%, beyond ${(threshold * 100).toFixed(1)}% tolerance`);
+    }
+
+    const executorDelayDelta = pct(candidateVariant.medianExecutorAfterCaptureDelayMs, bestVariant.medianExecutorAfterCaptureDelayMs);
+    if (executorDelayDelta != null && executorDelayDelta > threshold * 100) {
+      regressed = true;
+      reasons.push(`${candidateVariant.name} Sentry executor guard regressed by ${executorDelayDelta.toFixed(2)}%, beyond ${(threshold * 100).toFixed(1)}% tolerance`);
     }
   }
 
@@ -467,7 +499,11 @@ export function formatMetricSummary(result: BenchmarkResult): string {
   if (!result.ok) return `crash: ${result.error ?? "unknown error"}`;
   if (result.android) {
     return result.android.variants
-      .map((variant) => `${variant.id}=${variant.medianDurationMs.toFixed(1)}ms`)
+      .map((variant) => {
+        const firstCapture = isFiniteNumber(variant.medianFirstCaptureMs) ? `${variant.medianFirstCaptureMs.toFixed(1)}ms` : "n/a";
+        const executorDelay = isFiniteNumber(variant.medianExecutorAfterCaptureDelayMs) ? `${variant.medianExecutorAfterCaptureDelayMs.toFixed(1)}ms` : "n/a";
+        return `${variant.id}=${variant.medianDurationMs.toFixed(1)}ms capture=${firstCapture} executor=${executorDelay}`;
+      })
       .join("  ") || "android=no variants";
   }
   if (result.jvm) {

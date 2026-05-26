@@ -235,7 +235,7 @@ function renderAndroidDiagnostics(result: BenchmarkResult): string {
       : `btrace unavailable${variant.btrace?.error ? `: ${escapeHtml(variant.btrace.error)}` : ""}`;
     return `<tr><td>${escapeHtml(variant.name)}</td><td>${plainTraces}</td><td>${btrace}</td></tr>`;
   }).join("\n");
-  return `<details class="artifacts"><summary>Android trace artifacts <span>plain traces are scored; btrace is diagnostic-only</span></summary><table><thead><tr><th>Variant</th><th>Plain Perfetto traces</th><th>btrace Perfetto trace</th></tr></thead><tbody>${rows}</tbody></table></details>`;
+  return `<details class="artifacts"><summary>Android trace artifacts <span>plain traces score startup and first-capture guards; btrace is diagnostic-only</span></summary><table><thead><tr><th>Variant</th><th>Plain Perfetto traces</th><th>btrace Perfetto trace</th></tr></thead><tbody>${rows}</tbody></table></details>`;
 }
 
 function renderMetrics(attempt: ReportAttempt, baseline: BenchmarkResult): string {
@@ -247,7 +247,9 @@ function renderMetrics(attempt: ReportAttempt, baseline: BenchmarkResult): strin
       const delta = baselineVariant && baselineVariant.medianDurationMs
         ? `${((variant.medianDurationMs - baselineVariant.medianDurationMs) / baselineVariant.medianDurationMs * 100).toFixed(2)}%`
         : "n/a";
-      return `<div><span>${escapeHtml(variant.name)}</span><strong>${variant.medianDurationMs.toFixed(1)}ms</strong><em>${escapeHtml(delta)} vs baseline · ${escapeHtml(variant.metricName)}</em></div>`;
+      const firstCapture = Number.isFinite(variant.medianFirstCaptureMs) ? `${variant.medianFirstCaptureMs.toFixed(1)}ms first capture` : "first capture n/a";
+      const executorDelay = Number.isFinite(variant.medianExecutorAfterCaptureDelayMs) ? `${variant.medianExecutorAfterCaptureDelayMs.toFixed(1)}ms executor delay` : "executor delay n/a";
+      return `<div><span>${escapeHtml(variant.name)}</span><strong>${variant.medianDurationMs.toFixed(1)}ms</strong><em>${escapeHtml(delta)} vs baseline · ${escapeHtml(variant.metricName)} · ${escapeHtml(firstCapture)} · ${escapeHtml(executorDelay)}</em></div>`;
     }).join("\n");
   }
   if (result.jvm) {
