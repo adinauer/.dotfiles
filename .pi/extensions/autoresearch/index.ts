@@ -326,7 +326,7 @@ function inferRepoInput(text: string, cwd: string): string | null {
 
 function inferBaselineRef(text: string): string | null {
   const labeled = cleanFreeformToken(text.match(/\b(?:baseline|base|from|branch|ref)\s+([^\s,;]+)/i)?.[1] ?? "");
-  if (labeled && !/^(latest|last|previous|prev|run)$/i.test(labeled)) return labeled;
+  if (labeled && !/^(latest|last|previous|prev|run|scratch|fresh)$/i.test(labeled)) return labeled;
 
   const tokens = text.split(/\s+/).map(cleanFreeformToken);
   return tokens.find((token) =>
