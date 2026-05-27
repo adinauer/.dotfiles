@@ -14,6 +14,7 @@ data_sources: {
       atrace_categories: "gfx"
       atrace_categories: "dalvik"
       atrace_categories: "app"
+      atrace_apps: "*"
     }
   }
 }

@@ -149,8 +149,18 @@ async function publishSdk(pi: ExtensionAPI, root: string, mavenRepo: string, sig
   }
 }
 
-async function buildHarness(pi: ExtensionAPI, root: string, harnessDir: string, mavenRepo: string, sentryVersion: string, dsn: string, signal?: AbortSignal, enableBtrace = false): Promise<void> {
-  const tasks = VARIANTS.map((variant) => variant.assembleTask).join(" ");
+async function buildHarness(
+  pi: ExtensionAPI,
+  root: string,
+  harnessDir: string,
+  mavenRepo: string,
+  sentryVersion: string,
+  dsn: string,
+  signal?: AbortSignal,
+  enableBtrace = false,
+  cleanFirst = false,
+): Promise<void> {
+  const tasks = `${cleanFirst ? "clean " : ""}${VARIANTS.map((variant) => variant.assembleTask).join(" ")}`;
   const cmd = [
     `cd ${shellQuote(harnessDir)}`,
     `export AUTORESEARCH_MAVEN_REPO=${shellQuote(mavenRepo)}`,
@@ -172,8 +182,12 @@ async function configureRelayReachability(pi: ExtensionAPI, serial: string, port
 
 async function installApks(pi: ExtensionAPI, serial: string, harnessDir: string, signal?: AbortSignal): Promise<void> {
   for (const variant of VARIANTS) {
-    await adb(pi, serial, ["install", "-r", path.join(harnessDir, variant.apkPath)], signal, 5 * 60 * 1000);
+    await installApk(pi, serial, path.join(harnessDir, variant.apkPath), signal);
   }
+}
+
+async function installApk(pi: ExtensionAPI, serial: string, apkPath: string, signal?: AbortSignal): Promise<void> {
+  await adb(pi, serial, ["install", "-r", apkPath], signal, 5 * 60 * 1000);
 }
 
 async function ensureTraceProcessor(pi: ExtensionAPI, signal?: AbortSignal): Promise<string> {
@@ -207,6 +221,8 @@ async function queryPerfettoMetrics(
   pi: ExtensionAPI,
   tracePath: string,
   variant: VariantRuntime,
+  fallbackFirstCaptureMs: number,
+  fallbackExecutorAfterCaptureDelayMs: number,
   signal?: AbortSignal,
 ): Promise<{ durationMs: number; firstCaptureMs: number; executorAfterCaptureDelayMs: number; rawOutput: string }> {
   const traceProcessor = await ensureTraceProcessor(pi, signal);
@@ -272,20 +288,18 @@ select 'AUTORESEARCH_PERFETTO_EXECUTOR_AFTER_CAPTURE_DELAY=' || printf('%.6f', d
   }
 
   const firstCaptureMatch = output.match(/AUTORESEARCH_PERFETTO_FIRST_CAPTURE=([0-9]+(?:\.[0-9]+)?)/);
-  if (!firstCaptureMatch) {
-    throw new Error(`Perfetto trace did not contain a first capture guard slice for ${variant.packageName}\n${truncateText(output, 4000)}`);
-  }
-
   const executorDelayMatch = output.match(/AUTORESEARCH_PERFETTO_EXECUTOR_AFTER_CAPTURE_DELAY=([0-9]+(?:\.[0-9]+)?)/);
-  if (!executorDelayMatch) {
-    throw new Error(`Perfetto trace did not contain a first capture executor guard delay for ${variant.packageName}\n${truncateText(output, 4000)}`);
-  }
+  const firstCaptureMs = firstCaptureMatch ? Number(firstCaptureMatch[1]) : fallbackFirstCaptureMs;
+  const executorAfterCaptureDelayMs = executorDelayMatch ? Number(executorDelayMatch[1]) : fallbackExecutorAfterCaptureDelayMs;
+  const fallbackOutput = !firstCaptureMatch || !executorDelayMatch
+    ? `\nAUTORESEARCH_FIRST_CAPTURE_GUARD_SOURCE=logcat-clock fallback; Perfetto app slices missing for ${variant.packageName}`
+    : "";
 
   return {
     durationMs: Number(startupMatch[1]),
-    firstCaptureMs: Number(firstCaptureMatch[1]),
-    executorAfterCaptureDelayMs: Number(executorDelayMatch[1]),
-    rawOutput: output,
+    firstCaptureMs,
+    executorAfterCaptureDelayMs,
+    rawOutput: `${output}${fallbackOutput}`,
   };
 }
 
@@ -431,7 +445,7 @@ async function runVariantSample(
   await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000);
   await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
 
-  const perfetto = pi.exec("adb", ["-s", serial, "shell", "perfetto", "-o", deviceTrace, "-t", "8s", "sched", "freq", "idle", "am", "wm", "view", "gfx", "dalvik", "app"], { signal, timeout: 15_000 });
+  const perfetto = pi.exec("adb", ["-s", serial, "shell", "perfetto", "-o", deviceTrace, "-t", "8s", "-a", variant.packageName, "sched", "freq", "idle", "am", "wm", "view", "gfx", "dalvik", "app"], { signal, timeout: 15_000 });
   await sleep(500);
 
   await adb(pi, serial, ["shell", "am", "start", "-W", "-n", `${variant.packageName}/io.sentry.autoresearch.androidinit.MainActivity`], signal, 60_000);
@@ -446,7 +460,14 @@ async function runVariantSample(
   await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
   await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000).catch(() => undefined);
 
-  const perfettoMetric = await queryPerfettoMetrics(pi, traceAbsolute, variant, signal);
+  const perfettoMetric = await queryPerfettoMetrics(
+    pi,
+    traceAbsolute,
+    variant,
+    firstCapture.captureExceptionMs,
+    firstCapture.executorAfterCaptureDelayMs,
+    signal,
+  );
   return {
     durationMs: perfettoMetric.durationMs,
     firstCaptureMs: perfettoMetric.firstCaptureMs,
@@ -523,6 +544,66 @@ function median(values: number[]): number {
   return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+function toAndroidSample(sample: Awaited<ReturnType<typeof runVariantSample>>) {
+  return {
+    durationMs: sample.durationMs,
+    firstCaptureMs: sample.firstCaptureMs,
+    executorAfterCaptureDelayMs: sample.executorAfterCaptureDelayMs,
+    trace: { relativePath: sample.traceRelative, absolutePath: sample.traceAbsolute },
+    rawOutput: sample.raw,
+  };
+}
+
+async function ensureBaselineWorktree(pi: ExtensionAPI, root: string, config: RunConfig, signal?: AbortSignal): Promise<string> {
+  const baselineRoot = path.join(config.artifactRoot ?? path.dirname(root), "baseline-worktree");
+  try {
+    const commit = await currentCommit(pi, baselineRoot, signal);
+    if (commit === config.baselineSha) return baselineRoot;
+    throw new Error(`Baseline worktree ${baselineRoot} is at ${commit}, expected ${config.baselineSha}`);
+  } catch (error: any) {
+    if (!/not a git repository|No such file|ENOENT|cannot change to/i.test(error?.message || String(error))) throw error;
+  }
+
+  await fsp.rm(baselineRoot, { recursive: true, force: true });
+  await ensureDir(path.dirname(baselineRoot));
+  const result = await pi.exec("git", ["-C", config.repo, "worktree", "add", "--detach", baselineRoot, config.baselineSha], { signal, timeout: 5 * 60 * 1000 });
+  if (result.code !== 0) {
+    throw new Error(`Creating paired baseline worktree failed\n${truncateText(result.stderr || result.stdout || "", 4000)}`);
+  }
+  return baselineRoot;
+}
+
+async function copyBuiltApks(harnessDir: string, destinationDir: string): Promise<Record<string, string>> {
+  await fsp.rm(destinationDir, { recursive: true, force: true });
+  await ensureDir(destinationDir);
+  const apks: Record<string, string> = {};
+  for (const variant of VARIANTS) {
+    const destination = path.join(destinationDir, `${variant.id}.apk`);
+    await fsp.copyFile(path.join(harnessDir, variant.apkPath), destination);
+    apks[variant.id] = destination;
+  }
+  return apks;
+}
+
+async function buildApkSet(
+  pi: ExtensionAPI,
+  root: string,
+  harnessDir: string,
+  label: string,
+  dsn: string,
+  artifactRoot: string,
+  signal?: AbortSignal,
+  onUpdate?: (update: any) => void,
+): Promise<Record<string, string>> {
+  const mavenRepo = path.join(artifactRoot, "maven-repos", label);
+  onUpdate?.({ content: [{ type: "text", text: `Publishing ${label} SDK artifacts to ${mavenRepo}` }] });
+  await publishSdk(pi, root, mavenRepo, signal);
+  const sentryVersion = await readSentryVersion(root);
+  onUpdate?.({ content: [{ type: "text", text: `Building ${label} Android harness against io.sentry:sentry-android:${sentryVersion}` }] });
+  await buildHarness(pi, root, harnessDir, mavenRepo, sentryVersion, dsn, signal, false, true);
+  return copyBuiltApks(harnessDir, path.join(artifactRoot, "apks", label));
+}
+
 async function attachBtraceDiagnostics(
   pi: ExtensionAPI,
   root: string,
@@ -590,54 +671,86 @@ export async function runAndroidBenchmark(
 ): Promise<BenchmarkResult> {
   const artifactRoot = config.artifactRoot ?? path.join(expandHome("~/repos/sentry-java-autoresearch-artifacts"), config.runId);
   const harnessDir = path.join(artifactRoot, "android-init-harness");
-  const mavenRepo = path.join(artifactRoot, "maven-repo");
   const serial = config.androidDeviceSerial;
   if (!serial) throw new Error("Android scenario requires config.androidDeviceSerial");
 
   const relay = await startFakeRelay();
   try {
     const dsn = await configureRelayReachability(pi, serial, relay.port, signal);
-    onUpdate?.({ content: [{ type: "text", text: `Publishing SDK artifacts to ${mavenRepo}` }] });
-    await publishSdk(pi, root, mavenRepo, signal);
-    const sentryVersion = await readSentryVersion(root);
-    onUpdate?.({ content: [{ type: "text", text: `Building Android harness against io.sentry:sentry-android:${sentryVersion}` }] });
-    await buildHarness(pi, root, harnessDir, mavenRepo, sentryVersion, dsn, signal);
-    await installApks(pi, serial, harnessDir, signal);
-
     const warmups = Math.max(0, config.warmups);
     const samples = Math.max(1, config.samples);
     const variants: AndroidVariantResult[] = [];
     const rawLines: string[] = [];
+    const sampleMap = new Map<string, ReturnType<typeof toAndroidSample>[]>();
+    const pairedBaselineSampleMap = new Map<string, ReturnType<typeof toAndroidSample>[]>();
+
+    const candidateApks = await buildApkSet(pi, root, harnessDir, kind, dsn, artifactRoot, signal, onUpdate);
+    const baselineApks = kind === "candidate" && config.androidInterleavedBaseline !== false
+      ? await buildApkSet(pi, await ensureBaselineWorktree(pi, root, config, signal), harnessDir, "paired-baseline", dsn, artifactRoot, signal, onUpdate)
+      : null;
 
     for (const variant of VARIANTS) {
-      onUpdate?.({ content: [{ type: "text", text: `Measuring ${variant.name} (${samples} samples, ${warmups} warmups)` }] });
-      for (let i = 0; i < warmups; i++) {
+      sampleMap.set(variant.id, []);
+      if (baselineApks) pairedBaselineSampleMap.set(variant.id, []);
+    }
+
+    onUpdate?.({ content: [{ type: "text", text: `Measuring Android variants interleaved (${samples} samples, ${warmups} warmups)` }] });
+    for (let i = 0; i < warmups; i++) {
+      for (const variant of VARIANTS) {
+        if (baselineApks) {
+          await installApk(pi, serial, baselineApks[variant.id]!, signal);
+          await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline", "warmups"), -1 - i, signal).catch(() => undefined);
+        }
+        await installApk(pi, serial, candidateApks[variant.id]!, signal);
         await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "warmups"), -1 - i, signal).catch(() => undefined);
       }
-      const variantSamples = [];
-      for (let i = 0; i < samples; i++) {
+    }
+
+    for (let i = 0; i < samples; i++) {
+      for (const variant of VARIANTS) {
+        onUpdate?.({ content: [{ type: "text", text: `Measuring ${variant.name} sample ${i + 1}/${samples}${baselineApks ? " with paired baseline" : ""}` }] });
+        if (baselineApks) {
+          await installApk(pi, serial, baselineApks[variant.id]!, signal);
+          const baselineSample = await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline"), i, signal);
+          pairedBaselineSampleMap.get(variant.id)!.push(toAndroidSample(baselineSample));
+        }
+
+        await installApk(pi, serial, candidateApks[variant.id]!, signal);
         const sample = await runVariantSample(pi, serial, variant, artifactRoot, artifactGroup, i, signal);
         rawLines.push(sample.raw);
-        variantSamples.push({
-          durationMs: sample.durationMs,
-          firstCaptureMs: sample.firstCaptureMs,
-          executorAfterCaptureDelayMs: sample.executorAfterCaptureDelayMs,
-          trace: { relativePath: sample.traceRelative, absolutePath: sample.traceAbsolute },
-          rawOutput: sample.raw,
-        });
+        sampleMap.get(variant.id)!.push(toAndroidSample(sample));
       }
+    }
+
+    for (const variant of VARIANTS) {
+      const variantSamples = sampleMap.get(variant.id)!;
+      const pairedBaselineSamples = pairedBaselineSampleMap.get(variant.id);
+      const medianDurationMs = median(variantSamples.map((sample) => sample.durationMs));
+      const medianFirstCaptureMs = median(variantSamples.map((sample) => sample.firstCaptureMs));
+      const medianExecutorAfterCaptureDelayMs = median(variantSamples.map((sample) => sample.executorAfterCaptureDelayMs));
+      const baselineMedianDurationMs = pairedBaselineSamples?.length ? median(pairedBaselineSamples.map((sample) => sample.durationMs)) : undefined;
+      const baselineMedianFirstCaptureMs = pairedBaselineSamples?.length ? median(pairedBaselineSamples.map((sample) => sample.firstCaptureMs)) : undefined;
+      const baselineMedianExecutorAfterCaptureDelayMs = pairedBaselineSamples?.length ? median(pairedBaselineSamples.map((sample) => sample.executorAfterCaptureDelayMs)) : undefined;
       variants.push({
         id: variant.id,
         name: variant.name,
         metricName: variant.metricName,
-        medianDurationMs: median(variantSamples.map((sample) => sample.durationMs)),
-        medianFirstCaptureMs: median(variantSamples.map((sample) => sample.firstCaptureMs)),
-        medianExecutorAfterCaptureDelayMs: median(variantSamples.map((sample) => sample.executorAfterCaptureDelayMs)),
+        medianDurationMs,
+        medianFirstCaptureMs,
+        medianExecutorAfterCaptureDelayMs,
+        baselineMedianDurationMs,
+        baselineMedianFirstCaptureMs,
+        baselineMedianExecutorAfterCaptureDelayMs,
+        medianDurationDeltaMs: baselineMedianDurationMs == null ? undefined : medianDurationMs - baselineMedianDurationMs,
+        medianDurationDeltaPct: baselineMedianDurationMs == null ? undefined : ((medianDurationMs - baselineMedianDurationMs) / baselineMedianDurationMs) * 100,
+        pairedBaselineSamples,
         samples: variantSamples,
       });
     }
 
-    await attachBtraceDiagnostics(pi, root, config, harnessDir, mavenRepo, sentryVersion, dsn, serial, artifactRoot, artifactGroup, variants, signal, onUpdate);
+    const candidateMavenRepo = path.join(artifactRoot, "maven-repos", kind);
+    const sentryVersion = await readSentryVersion(root);
+    await attachBtraceDiagnostics(pi, root, config, harnessDir, candidateMavenRepo, sentryVersion, dsn, serial, artifactRoot, artifactGroup, variants, signal, onUpdate);
 
     const totalDurationMs = variants.reduce((sum, variant) => sum + variant.medianDurationMs, 0);
     const benchmarkSamples: BenchmarkSample[] = [{ allocatedBytes: totalDurationMs, gcCount: 0, gcTimeMs: 0, cpuTimeMs: totalDurationMs, wallTimeMs: totalDurationMs }];

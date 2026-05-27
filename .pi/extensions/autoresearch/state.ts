@@ -49,6 +49,7 @@ export interface RunConfig {
   androidBtraceEnabled?: boolean;
   androidBtraceDurationSeconds?: number;
   androidBtraceSampleIntervalNs?: number;
+  androidInterleavedBaseline?: boolean;
 }
 
 export interface BenchmarkSample {
@@ -98,6 +99,12 @@ export interface AndroidVariantResult {
   medianDurationMs: number;
   medianFirstCaptureMs: number;
   medianExecutorAfterCaptureDelayMs: number;
+  baselineMedianDurationMs?: number;
+  baselineMedianFirstCaptureMs?: number;
+  baselineMedianExecutorAfterCaptureDelayMs?: number;
+  medianDurationDeltaMs?: number;
+  medianDurationDeltaPct?: number;
+  pairedBaselineSamples?: AndroidVariantSample[];
   samples: AndroidVariantSample[];
   btrace?: AndroidBtraceDiagnostic;
   hotspots?: AndroidHotspot[];
@@ -502,7 +509,10 @@ export function formatMetricSummary(result: BenchmarkResult): string {
       .map((variant) => {
         const firstCapture = isFiniteNumber(variant.medianFirstCaptureMs) ? `${variant.medianFirstCaptureMs.toFixed(1)}ms` : "n/a";
         const executorDelay = isFiniteNumber(variant.medianExecutorAfterCaptureDelayMs) ? `${variant.medianExecutorAfterCaptureDelayMs.toFixed(1)}ms` : "n/a";
-        return `${variant.id}=${variant.medianDurationMs.toFixed(1)}ms capture=${firstCapture} executor=${executorDelay}`;
+        const pairedBaseline = isFiniteNumber(variant.baselineMedianDurationMs)
+          ? ` baseline=${variant.baselineMedianDurationMs.toFixed(1)}ms Δ=${(variant.medianDurationDeltaMs ?? variant.medianDurationMs - variant.baselineMedianDurationMs).toFixed(1)}ms`
+          : "";
+        return `${variant.id}=${variant.medianDurationMs.toFixed(1)}ms${pairedBaseline} capture=${firstCapture} executor=${executorDelay}`;
       })
       .join("  ") || "android=no variants";
   }

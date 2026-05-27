@@ -123,7 +123,7 @@ function setReadyWidget(ctx: any) {
 function helpText(): string {
   return [
     "Autoresearch commands:",
-    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 5] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-device <serial>] [--no-worker]",
+    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 21 for android-init, 5 for jvm] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-device <serial>] [--no-worker]",
     "  /autoresearch start continue from latest on origin/main",
     "  /autoresearch status",
     "  /autoresearch report",
@@ -489,6 +489,7 @@ ${objective}
 - Batch size: ${config.batchSize ?? config.batchLimit}
 - Samples: ${config.samples}
 - Warmups: ${config.warmups}
+- Android paired baseline: ${isAndroid ? (config.androidInterleavedBaseline === false ? "disabled" : "enabled (baseline and candidate are rerun per variant sample)") : "n/a"}
 - Android btrace diagnostic: ${config.androidBtraceEnabled === false ? "disabled" : `enabled (${config.androidBtraceDurationSeconds ?? 8}s, sample interval ${config.androidBtraceSampleIntervalNs ?? 1000000}ns, diagnostic-only)`}
 - CPU/wall guardrail: ${(config.cpuWallRegressionThreshold * 100).toFixed(1)}%
 - Attempt number offset: ${config.attemptNumberOffset ?? 0}
@@ -639,7 +640,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
     const nextAttemptId = attemptIdForNumber(nextAttemptNumber);
     const referenceContext = formatReferenceRunContext(config?.referenceRuns ?? []);
     const scenarioLine = config?.runnerType === "android-init-perfetto"
-      ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
+      ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; variants are measured in an interleaved order, and candidate runs rerun the baseline per variant sample for paired comparison. Every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
       : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured.";
     return {
       systemPrompt: `${event.systemPrompt}\n\n# Autoresearch Run Context\nYou are in an autoresearch worktree. ${scenarioLine} Read autoresearch.md, modify SDK code only, then use run_experiment and log_experiment for each candidate. Each candidate must be an independent patch against baseline ${config?.baselineSha ?? "unknown"}; do not stack changes on top of previous winners. log_experiment commits every attempt on its own branch, then switches to a fresh baseline branch for the next attempt. Current run: ${config?.runId ?? "unknown"}. Experiments: ${count}/${config?.batchLimit ?? "?"}. Next attempt ID: ${nextAttemptId}. Current best standalone candidate: ${best ? formatMetricSummary(best) : "unknown"}.\n\nReferenced previous attempts to avoid repeating:\n${referenceContext}\n\nFocus on new optimization ideas that are not already represented above. Stop and summarize when log_experiment reports batch completion.`,
@@ -689,8 +690,8 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const runId = optionString(parsed.options, "run-id", defaultRunId());
       const batchLimitFallback = inferBatchLimit(freeformText(parsed)) ?? 10;
       const batchLimit = Math.max(1, Math.floor(optionNumber(parsed.options, "batch-limit", batchLimitFallback)));
-      const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", 5)));
-      const warmups = Math.max(0, Math.floor(optionNumber(parsed.options, "warmups", scenario.runnerType === "android-init-perfetto" ? 0 : 1)));
+      const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", scenario.runnerType === "android-init-perfetto" ? 21 : 5)));
+      const warmups = Math.max(0, Math.floor(optionNumber(parsed.options, "warmups", 1)));
       const thresholdDefault = scenario.regressionTolerance ?? (scenario.runnerType === "android-init-perfetto" ? 0.05 : 1.00);
       const cpuWallRegressionThreshold = Math.max(0, optionNumber(parsed.options, "cpu-wall-regression-threshold", thresholdDefault));
       const referenceRuns = await loadReferenceRuns(startInputs.referenceRunInputs);
@@ -752,6 +753,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         androidBtraceEnabled: scenario.runnerType === "android-init-perfetto" ? true : undefined,
         androidBtraceDurationSeconds: scenario.runnerType === "android-init-perfetto" ? 8 : undefined,
         androidBtraceSampleIntervalNs: scenario.runnerType === "android-init-perfetto" ? 1_000_000 : undefined,
+        androidInterleavedBaseline: scenario.runnerType === "android-init-perfetto" ? true : undefined,
       };
 
       await ensureDir(runPaths(worktreePath).stateDir);
