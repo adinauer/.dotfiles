@@ -34,6 +34,11 @@ interface VariantRuntime {
   firstCaptureExecutorTaskTraceSection: string;
 }
 
+interface PerfettoCaptureMode {
+  kind: "stdout" | "device-file";
+  deviceDir?: string;
+}
+
 const BTRACE_JAR_URL = "https://repo1.maven.org/maven2/com/bytedance/btrace/rhea-trace-processor/3.0.0/rhea-trace-processor-3.0.0.jar";
 const TRACE_PROCESSOR_URL = "https://get.perfetto.dev/trace_processor";
 const BTRACE_DEFAULT_DURATION_SECONDS = 8;
@@ -188,6 +193,12 @@ async function installApks(pi: ExtensionAPI, serial: string, harnessDir: string,
 
 async function installApk(pi: ExtensionAPI, serial: string, apkPath: string, signal?: AbortSignal): Promise<void> {
   await adb(pi, serial, ["install", "-r", apkPath], signal, 5 * 60 * 1000);
+}
+
+async function keepAndroidDeviceAwake(pi: ExtensionAPI, serial: string, signal?: AbortSignal): Promise<void> {
+  await adb(pi, serial, ["shell", "svc", "power", "stayon", "true"], signal, 30_000).catch(() => undefined);
+  await adb(pi, serial, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"], signal, 30_000).catch(() => undefined);
+  await adb(pi, serial, ["shell", "wm", "dismiss-keyguard"], signal, 30_000).catch(() => undefined);
 }
 
 async function ensureTraceProcessor(pi: ExtensionAPI, signal?: AbortSignal): Promise<string> {
@@ -426,6 +437,100 @@ function safeArtifactName(value: string): string {
   return value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
+async function assertTraceFile(traceAbsolute: string, variantId: string): Promise<void> {
+  const traceStat = await fsp.stat(traceAbsolute).catch(() => null);
+  if (!traceStat || traceStat.size === 0) throw new Error(`Perfetto did not write a trace file for ${variantId}: ${traceAbsolute}`);
+}
+
+function startPerfettoCapture(
+  pi: ExtensionAPI,
+  serial: string,
+  mode: PerfettoCaptureMode,
+  perfettoConfigPath: string,
+  traceAbsolute: string,
+  traceName: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const deviceTrace = mode.kind === "device-file" ? `${mode.deviceDir}/${traceName}.perfetto-trace` : null;
+  const command = mode.kind === "stdout"
+    ? `adb -s ${shellQuote(serial)} shell perfetto --txt -c - -o - < ${shellQuote(perfettoConfigPath)} > ${shellQuote(traceAbsolute)}`
+    : `adb -s ${shellQuote(serial)} shell perfetto --txt -c - -o ${shellQuote(deviceTrace!)} < ${shellQuote(perfettoConfigPath)}`;
+  const perfetto = pi.exec("bash", ["-lc", command], { signal, timeout: 15_000 });
+
+  return (async () => {
+    const result = await perfetto;
+    if (result.code !== 0) {
+      throw new Error(`Perfetto capture failed for ${traceName}\n${truncateText(result.stderr || result.stdout || "", 4000)}`);
+    }
+    if (deviceTrace) {
+      await adb(pi, serial, ["pull", deviceTrace, traceAbsolute], signal, 60_000);
+      await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
+    }
+    await assertTraceFile(traceAbsolute, traceName);
+  })();
+}
+
+async function tryPerfettoCaptureMode(
+  pi: ExtensionAPI,
+  serial: string,
+  mode: PerfettoCaptureMode,
+  artifactRoot: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const smokeDir = path.join(artifactRoot, "perfetto-smoke");
+  await ensureDir(smokeDir);
+  const name = `smoke-${process.pid}-${Date.now()}-${mode.kind}${mode.deviceDir ? `-${safeArtifactName(mode.deviceDir)}` : ""}`;
+  const configPath = path.join(smokeDir, `${name}.pbtx`);
+  const tracePath = path.join(smokeDir, `${name}.perfetto-trace`);
+  await fsp.writeFile(configPath, "buffers: { size_kb: 1024 fill_policy: DISCARD }\nduration_ms: 100\n", "utf8");
+  await fsp.rm(tracePath, { force: true });
+
+  const deviceTrace = mode.kind === "device-file" ? `${mode.deviceDir}/${name}.perfetto-trace` : null;
+  if (deviceTrace) await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
+
+  try {
+    await startPerfettoCapture(pi, serial, mode, configPath, tracePath, name, signal);
+    return null;
+  } catch (error: any) {
+    return error?.message || String(error);
+  } finally {
+    if (deviceTrace) await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
+    await fsp.rm(configPath, { force: true }).catch(() => undefined);
+    await fsp.rm(tracePath, { force: true }).catch(() => undefined);
+  }
+}
+
+async function selectPerfettoCaptureMode(
+  pi: ExtensionAPI,
+  serial: string,
+  artifactRoot: string,
+  signal?: AbortSignal,
+): Promise<PerfettoCaptureMode> {
+  const modes: PerfettoCaptureMode[] = [
+    { kind: "stdout" },
+    { kind: "device-file", deviceDir: "/data/misc/perfetto-traces" },
+    { kind: "device-file", deviceDir: "/data/local/tmp" },
+    { kind: "device-file", deviceDir: "/sdcard/Download" },
+  ];
+  const failures: string[] = [];
+  for (const mode of modes) {
+    const label = mode.kind === "stdout" ? "stdout (-o -)" : mode.deviceDir!;
+    const failure = await tryPerfettoCaptureMode(pi, serial, mode, artifactRoot, signal);
+    if (!failure) return mode;
+    failures.push(`${label}: ${truncateText(failure, 1000)}`);
+  }
+
+  const sdk = (await adbOutput(pi, serial, ["shell", "getprop", "ro.build.version.sdk"], signal, 30_000).catch(() => "")).trim();
+  const release = (await adbOutput(pi, serial, ["shell", "getprop", "ro.build.version.release"], signal, 30_000).catch(() => "")).trim();
+  throw new Error([
+    `Android device ${serial}${release ? ` (Android ${release}${sdk ? ` / API ${sdk}` : ""})` : ""} cannot write Perfetto traces from adb shell.`,
+    "Autoresearch android-init requires a device whose shell Perfetto can write either stdout traces or a pullable trace file.",
+    "Use a newer physical device, a Pixel/emulator image with Perfetto tracing enabled, or a rooted/userdebug device that has /data/misc/perfetto-traces available.",
+    "Perfetto capture attempts:",
+    ...failures.map((failure) => `- ${failure}`),
+  ].join("\n"));
+}
+
 async function runVariantSample(
   pi: ExtensionAPI,
   serial: string,
@@ -433,6 +538,8 @@ async function runVariantSample(
   artifactRoot: string,
   artifactGroup: string,
   sampleIndex: number,
+  perfettoConfigPath: string,
+  perfettoCaptureMode: PerfettoCaptureMode,
   signal?: AbortSignal,
 ): Promise<{ durationMs: number; firstCaptureMs: number; executorAfterCaptureDelayMs: number; metricName: string; traceRelative: string; traceAbsolute: string; raw: string }> {
   const sampleName = sampleIndex < 0 ? `warmup-${Math.abs(sampleIndex)}` : `sample-${sampleIndex + 1}`;
@@ -440,24 +547,31 @@ async function runVariantSample(
   const traceAbsolute = path.join(artifactRoot, traceRelative);
   await ensureDir(path.dirname(traceAbsolute));
 
-  const deviceTrace = `/data/misc/perfetto-traces/autoresearch-${safeArtifactName(artifactGroup)}-${variant.id}-${sampleName}.perfetto-trace`;
+  const traceName = `${safeArtifactName(artifactGroup)}-${variant.id}-${sampleName}`;
+  if (perfettoCaptureMode.kind === "device-file") {
+    await adb(pi, serial, ["shell", "rm", "-f", `${perfettoCaptureMode.deviceDir}/${traceName}.perfetto-trace`], signal, 30_000).catch(() => undefined);
+  }
+  await fsp.rm(traceAbsolute, { force: true });
+  await keepAndroidDeviceAwake(pi, serial, signal);
   await adb(pi, serial, ["logcat", "-c"], signal, 30_000);
   await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000);
-  await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
 
-  const perfetto = pi.exec("adb", ["-s", serial, "shell", "perfetto", "-o", deviceTrace, "-t", "8s", "-a", variant.packageName, "sched", "freq", "idle", "am", "wm", "view", "gfx", "dalvik", "app"], { signal, timeout: 15_000 });
+  const perfetto = startPerfettoCapture(
+    pi,
+    serial,
+    perfettoCaptureMode,
+    perfettoConfigPath,
+    traceAbsolute,
+    traceName,
+    signal,
+  );
   await sleep(500);
 
   await adb(pi, serial, ["shell", "am", "start", "-W", "-n", `${variant.packageName}/io.sentry.autoresearch.androidinit.MainActivity`], signal, 60_000);
   const parsed = await waitForResult(pi, serial, variant.id, signal);
   await triggerFirstCaptureGuard(pi, serial, variant, signal);
   const firstCapture = await waitForFirstCaptureResult(pi, serial, variant.id, signal);
-  const perfettoResult = await perfetto;
-  if (perfettoResult.code !== 0) {
-    throw new Error(`Perfetto capture failed for ${variant.id}\n${truncateText(perfettoResult.stderr || perfettoResult.stdout || "", 4000)}`);
-  }
-  await adb(pi, serial, ["pull", deviceTrace, traceAbsolute], signal, 60_000);
-  await adb(pi, serial, ["shell", "rm", "-f", deviceTrace], signal, 30_000).catch(() => undefined);
+  await perfetto;
   await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000).catch(() => undefined);
 
   const perfettoMetric = await queryPerfettoMetrics(
@@ -676,6 +790,7 @@ export async function runAndroidBenchmark(
 
   const relay = await startFakeRelay();
   try {
+    await keepAndroidDeviceAwake(pi, serial, signal);
     const dsn = await configureRelayReachability(pi, serial, relay.port, signal);
     const warmups = Math.max(0, config.warmups);
     const samples = Math.max(1, config.samples);
@@ -694,15 +809,19 @@ export async function runAndroidBenchmark(
       if (baselineApks) pairedBaselineSampleMap.set(variant.id, []);
     }
 
+    const perfettoConfigPath = path.join(scenario.path, "perfetto.pbtx");
+    onUpdate?.({ content: [{ type: "text", text: "Checking Android Perfetto trace output support" }] });
+    const perfettoCaptureMode = await selectPerfettoCaptureMode(pi, serial, artifactRoot, signal);
+
     onUpdate?.({ content: [{ type: "text", text: `Measuring Android variants interleaved (${samples} samples, ${warmups} warmups)` }] });
     for (let i = 0; i < warmups; i++) {
       for (const variant of VARIANTS) {
         if (baselineApks) {
           await installApk(pi, serial, baselineApks[variant.id]!, signal);
-          await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline", "warmups"), -1 - i, signal).catch(() => undefined);
+          await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline", "warmups"), -1 - i, perfettoConfigPath, perfettoCaptureMode, signal).catch(() => undefined);
         }
         await installApk(pi, serial, candidateApks[variant.id]!, signal);
-        await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "warmups"), -1 - i, signal).catch(() => undefined);
+        await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "warmups"), -1 - i, perfettoConfigPath, perfettoCaptureMode, signal).catch(() => undefined);
       }
     }
 
@@ -711,12 +830,12 @@ export async function runAndroidBenchmark(
         onUpdate?.({ content: [{ type: "text", text: `Measuring ${variant.name} sample ${i + 1}/${samples}${baselineApks ? " with paired baseline" : ""}` }] });
         if (baselineApks) {
           await installApk(pi, serial, baselineApks[variant.id]!, signal);
-          const baselineSample = await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline"), i, signal);
+          const baselineSample = await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline"), i, perfettoConfigPath, perfettoCaptureMode, signal);
           pairedBaselineSampleMap.get(variant.id)!.push(toAndroidSample(baselineSample));
         }
 
         await installApk(pi, serial, candidateApks[variant.id]!, signal);
-        const sample = await runVariantSample(pi, serial, variant, artifactRoot, artifactGroup, i, signal);
+        const sample = await runVariantSample(pi, serial, variant, artifactRoot, artifactGroup, i, perfettoConfigPath, perfettoCaptureMode, signal);
         rawLines.push(sample.raw);
         sampleMap.get(variant.id)!.push(toAndroidSample(sample));
       }

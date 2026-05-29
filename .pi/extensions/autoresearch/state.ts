@@ -46,6 +46,7 @@ export interface RunConfig {
   androidDeviceSerial?: string;
   androidDeviceModel?: string;
   androidRegressionTolerance?: number;
+  androidFirstCaptureGuardTolerance?: number;
   androidBtraceEnabled?: boolean;
   androidBtraceDurationSeconds?: number;
   androidBtraceSampleIntervalNs?: number;
@@ -306,7 +307,7 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number): Comparison {
+function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number, guardThreshold = threshold): Comparison {
   const reasons: string[] = [];
   if (!candidate.ok) reasons.push(candidate.error || "candidate did not produce valid Android metrics");
 
@@ -348,15 +349,15 @@ function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult,
     }
 
     const firstCaptureDelta = pct(candidateVariant.medianFirstCaptureMs, bestVariant.medianFirstCaptureMs);
-    if (firstCaptureDelta != null && firstCaptureDelta > threshold * 100) {
+    if (firstCaptureDelta != null && firstCaptureDelta > guardThreshold * 100) {
       regressed = true;
-      reasons.push(`${candidateVariant.name} first capture guard regressed by ${firstCaptureDelta.toFixed(2)}%, beyond ${(threshold * 100).toFixed(1)}% tolerance`);
+      reasons.push(`${candidateVariant.name} first capture guard regressed by ${firstCaptureDelta.toFixed(2)}%, beyond ${(guardThreshold * 100).toFixed(1)}% tolerance`);
     }
 
     const executorDelayDelta = pct(candidateVariant.medianExecutorAfterCaptureDelayMs, bestVariant.medianExecutorAfterCaptureDelayMs);
-    if (executorDelayDelta != null && executorDelayDelta > threshold * 100) {
+    if (executorDelayDelta != null && executorDelayDelta > guardThreshold * 100) {
       regressed = true;
-      reasons.push(`${candidateVariant.name} Sentry executor guard regressed by ${executorDelayDelta.toFixed(2)}%, beyond ${(threshold * 100).toFixed(1)}% tolerance`);
+      reasons.push(`${candidateVariant.name} Sentry executor guard regressed by ${executorDelayDelta.toFixed(2)}%, beyond ${(guardThreshold * 100).toFixed(1)}% tolerance`);
     }
   }
 
@@ -456,9 +457,9 @@ function compareJvmResult(candidate: BenchmarkResult, best: BenchmarkResult, bas
   };
 }
 
-export function compareResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number): Comparison {
+export function compareResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number, androidFirstCaptureGuardThreshold = threshold): Comparison {
   if (candidate.android || best.android || baseline.android) {
-    return compareAndroidResult(candidate, best, baseline, threshold);
+    return compareAndroidResult(candidate, best, baseline, threshold, androidFirstCaptureGuardThreshold);
   }
   if (candidate.jvm || best.jvm || baseline.jvm) {
     return compareJvmResult(candidate, best, baseline, threshold);

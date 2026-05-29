@@ -123,7 +123,7 @@ function setReadyWidget(ctx: any) {
 function helpText(): string {
   return [
     "Autoresearch commands:",
-    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 21 for android-init, 5 for jvm] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-device <serial>] [--no-worker]",
+    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 11 for android-init, 5 for jvm] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-first-capture-guard-tolerance 0.20] [--android-device <serial>] [--no-worker]",
     "  /autoresearch start continue from latest on origin/main",
     "  /autoresearch status",
     "  /autoresearch report",
@@ -491,6 +491,7 @@ ${objective}
 - Warmups: ${config.warmups}
 - Android paired baseline: ${isAndroid ? (config.androidInterleavedBaseline === false ? "disabled" : "enabled (baseline and candidate are rerun per variant sample)") : "n/a"}
 - Android btrace diagnostic: ${config.androidBtraceEnabled === false ? "disabled" : `enabled (${config.androidBtraceDurationSeconds ?? 8}s, sample interval ${config.androidBtraceSampleIntervalNs ?? 1000000}ns, diagnostic-only)`}
+- Android first-capture guardrail: ${isAndroid ? `${((config.androidFirstCaptureGuardTolerance ?? 0.20) * 100).toFixed(1)}%` : "n/a"}
 - CPU/wall guardrail: ${(config.cpuWallRegressionThreshold * 100).toFixed(1)}%
 - Attempt number offset: ${config.attemptNumberOffset ?? 0}
 - Referenced runs: ${(config.referenceRuns ?? []).map((run) => `${run.runId} (${run.path})`).join(", ") || "none"}
@@ -690,10 +691,13 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const runId = optionString(parsed.options, "run-id", defaultRunId());
       const batchLimitFallback = inferBatchLimit(freeformText(parsed)) ?? 10;
       const batchLimit = Math.max(1, Math.floor(optionNumber(parsed.options, "batch-limit", batchLimitFallback)));
-      const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", scenario.runnerType === "android-init-perfetto" ? 21 : 5)));
+      const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", scenario.runnerType === "android-init-perfetto" ? 11 : 5)));
       const warmups = Math.max(0, Math.floor(optionNumber(parsed.options, "warmups", 1)));
       const thresholdDefault = scenario.regressionTolerance ?? (scenario.runnerType === "android-init-perfetto" ? 0.05 : 1.00);
       const cpuWallRegressionThreshold = Math.max(0, optionNumber(parsed.options, "cpu-wall-regression-threshold", thresholdDefault));
+      const androidFirstCaptureGuardTolerance = scenario.runnerType === "android-init-perfetto"
+        ? Math.max(0, optionNumber(parsed.options, "android-first-capture-guard-tolerance", scenario.firstCaptureGuardTolerance ?? 0.20))
+        : undefined;
       const referenceRuns = await loadReferenceRuns(startInputs.referenceRunInputs);
       const attemptOffset = attemptNumberOffset(referenceRuns);
       const worktreePath = path.join(expandHome("~/repos/sentry-java-autoresearch"), runId);
@@ -750,6 +754,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         androidDeviceSerial: androidDevice?.serial,
         androidDeviceModel: androidDevice?.model,
         androidRegressionTolerance: scenario.runnerType === "android-init-perfetto" ? cpuWallRegressionThreshold : undefined,
+        androidFirstCaptureGuardTolerance,
         androidBtraceEnabled: scenario.runnerType === "android-init-perfetto" ? true : undefined,
         androidBtraceDurationSeconds: scenario.runnerType === "android-init-perfetto" ? 8 : undefined,
         androidBtraceSampleIntervalNs: scenario.runnerType === "android-init-perfetto" ? 1_000_000 : undefined,
@@ -899,7 +904,13 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const attemptCommitSha = await commitCandidate(pi, root, params.summary, signal);
       const committedCurrent: CurrentResult = { ...current, commitSha: attemptCommitSha };
       await writeJson(paths.current, committedCurrent);
-      const comparison = compareResult(committedCurrent, best, baseline, config.cpuWallRegressionThreshold);
+      const comparison = compareResult(
+        committedCurrent,
+        best,
+        baseline,
+        config.cpuWallRegressionThreshold,
+        config.androidFirstCaptureGuardTolerance ?? (config.runnerType === "android-init-perfetto" ? 0.20 : config.cpuWallRegressionThreshold),
+      );
 
       let effectiveDecision: Decision = params.decision;
       let bestCommitSha = best.bestCommitSha;

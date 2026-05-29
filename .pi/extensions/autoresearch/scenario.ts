@@ -12,6 +12,7 @@ export interface ScenarioDefinition {
   runnerType: "jvm-gradle-fake-relay" | "android-init-perfetto";
   path: string;
   regressionTolerance?: number;
+  firstCaptureGuardTolerance?: number;
   variants?: Array<{ id: string; name: string; metricName: string; resetPolicy?: string }>;
 }
 
@@ -35,6 +36,7 @@ export async function discoverScenarios(): Promise<ScenarioDefinition[]> {
         runnerType: raw.runnerType,
         path: scenarioPath,
         regressionTolerance: typeof raw.regressionTolerance === "number" ? raw.regressionTolerance : undefined,
+        firstCaptureGuardTolerance: typeof raw.firstCaptureGuardTolerance === "number" ? raw.firstCaptureGuardTolerance : undefined,
         variants: Array.isArray(raw.variants) ? raw.variants : undefined,
       });
     } catch (error: any) {

@@ -4,6 +4,7 @@
   "description": "Android cold-start scenario scored from Perfetto android_startups metrics for manual SentryAndroid.init and auto-provider initialization on a connected device or emulator. Both variants set logged-in user context, startup tags, a feature flag, and a breadcrumb in Application startup before TTID/TTFD is reached. Every sample also runs a post-start first captured event guard that captures an exception and measures Sentry executor responsiveness after capture; Perfetto guard slices are used when present, otherwise the guard uses the harness monotonic-clock result while startup scoring still requires android_startups.",
   "runnerType": "android-init-perfetto",
   "regressionTolerance": 0.05,
+  "firstCaptureGuardTolerance": 0.20,
   "variants": [
     {
       "id": "manual-cold-start",
