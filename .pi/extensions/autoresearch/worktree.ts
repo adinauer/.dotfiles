@@ -53,24 +53,35 @@ export async function worktreeDirty(pi: ExtensionAPI, worktreePath: string, sign
   return isDirty(pi, worktreePath, signal);
 }
 
+const EXCLUDE_PATHSPECS = [
+  ":(exclude).autoresearch",
+  ":(exclude).claude/settings.json",
+  ":(exclude).pi",
+  ":(exclude).pi/**",
+  ":(exclude)autoresearch.md",
+  ":(exclude)autoresearch.jsonl",
+  ":(exclude)autoresearch.ideas.md",
+  ":(exclude)autoresearch-report.html",
+];
+
 export async function candidatePatch(pi: ExtensionAPI, worktreePath: string, baseCommitSha: string, signal?: AbortSignal, contextLines = 12): Promise<CandidatePatch> {
-  const diff = await execGit(pi, worktreePath, [
-    "diff",
-    `--unified=${contextLines}`,
-    "--no-ext-diff",
-    baseCommitSha,
-    "--",
-    ".",
-    ":(exclude).autoresearch",
-    ":(exclude).claude/settings.json",
-    ":(exclude).pi",
-    ":(exclude).pi/**",
-    ":(exclude)autoresearch.md",
-    ":(exclude)autoresearch.jsonl",
-    ":(exclude)autoresearch.ideas.md",
-    ":(exclude)autoresearch-report.html",
-  ], signal);
-  return { baseCommitSha, contextLines, diff: diff.stdout };
+  // Mark untracked new files as intent-to-add so git diff sees them.
+  await execGit(pi, worktreePath, ["add", "-N", "--", ".", ...EXCLUDE_PATHSPECS], signal);
+  try {
+    const diff = await execGit(pi, worktreePath, [
+      "diff",
+      `--unified=${contextLines}`,
+      "--no-ext-diff",
+      baseCommitSha,
+      "--",
+      ".",
+      ...EXCLUDE_PATHSPECS,
+    ], signal);
+    return { baseCommitSha, contextLines, diff: diff.stdout };
+  } finally {
+    // Remove intent-to-add markers to restore untracked state.
+    await execGit(pi, worktreePath, ["reset", "HEAD", "--", "."], signal).catch(() => undefined);
+  }
 }
 
 export async function currentBranchName(pi: ExtensionAPI, worktreePath: string, signal?: AbortSignal): Promise<string | null> {
@@ -117,15 +128,8 @@ export async function commitCandidate(pi: ExtensionAPI, worktreePath: string, su
     "-A",
     "--",
     ".",
-    ":(exclude).autoresearch",
     ":(exclude).autoresearch/**",
-    ":(exclude).claude/settings.json",
-    ":(exclude).pi",
-    ":(exclude).pi/**",
-    ":(exclude)autoresearch.md",
-    ":(exclude)autoresearch.jsonl",
-    ":(exclude)autoresearch.ideas.md",
-    ":(exclude)autoresearch-report.html",
+    ...EXCLUDE_PATHSPECS,
   ], signal);
 
   const diff = await execGit(pi, worktreePath, ["diff", "--cached", "--name-only"], signal);
