@@ -1,8 +1,8 @@
 {
   "lastChangelogVersion": "0.78.0",
-  "defaultProvider": "openai-codex",
-  "defaultModel": "gpt-5.5",
-  "defaultThinkingLevel": "high",
+  "defaultProvider": "anthropic",
+  "defaultModel": "claude-opus-4-8",
+  "defaultThinkingLevel": "xhigh",
   "skills": [
     "~/.claude/skills"
   ],
@@ -14,6 +14,7 @@
     "anthropic/claude-opus-4-7",
     "openai-codex/gpt-5.5",
     "openai-codex/gpt-5.4",
-    "openai-codex/gpt-5.3-codex"
+    "openai-codex/gpt-5.3-codex",
+    "anthropic/claude-opus-4-8"
   ]
 }
