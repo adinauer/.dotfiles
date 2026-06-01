@@ -147,8 +147,8 @@ async function launchWorkerPane(pi: ExtensionAPI, worktreePath: string): Promise
   const command = [
     "pi",
     "-e", shellQuote(EXTENSION_PATH),
-    "--model", "anthropic/claude-opus-4-6",
-    "--thinking", "medium",
+    "--model", "anthropic/claude-opus-4-8",
+    "--thinking", "xhigh",
     "--tools", "read,bash,write,edit,init_experiment,run_experiment,log_experiment",
     "--append-system-prompt", shellQuote(AUTORESEARCH_AGENT_PROMPT),
     shellQuote(prompt),
