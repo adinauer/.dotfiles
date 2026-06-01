@@ -187,12 +187,13 @@ async function configureRelayReachability(pi: ExtensionAPI, serial: string, port
 
 async function installApks(pi: ExtensionAPI, serial: string, harnessDir: string, signal?: AbortSignal): Promise<void> {
   for (const variant of VARIANTS) {
-    await installApk(pi, serial, path.join(harnessDir, variant.apkPath), signal);
+    await installApk(pi, serial, path.join(harnessDir, variant.apkPath), variant.packageName, signal);
   }
 }
 
-async function installApk(pi: ExtensionAPI, serial: string, apkPath: string, signal?: AbortSignal): Promise<void> {
+async function installApk(pi: ExtensionAPI, serial: string, apkPath: string, packageName: string, signal?: AbortSignal): Promise<void> {
   await adb(pi, serial, ["install", "-r", apkPath], signal, 5 * 60 * 1000);
+  await adb(pi, serial, ["shell", "cmd", "package", "compile", "-m", "speed", "-f", packageName], signal, 5 * 60 * 1000);
 }
 
 async function keepAndroidDeviceAwake(pi: ExtensionAPI, serial: string, signal?: AbortSignal): Promise<void> {
@@ -817,10 +818,10 @@ export async function runAndroidBenchmark(
     for (let i = 0; i < warmups; i++) {
       for (const variant of VARIANTS) {
         if (baselineApks) {
-          await installApk(pi, serial, baselineApks[variant.id]!, signal);
+          await installApk(pi, serial, baselineApks[variant.id]!, variant.packageName, signal);
           await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline", "warmups"), -1 - i, perfettoConfigPath, perfettoCaptureMode, signal).catch(() => undefined);
         }
-        await installApk(pi, serial, candidateApks[variant.id]!, signal);
+        await installApk(pi, serial, candidateApks[variant.id]!, variant.packageName, signal);
         await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "warmups"), -1 - i, perfettoConfigPath, perfettoCaptureMode, signal).catch(() => undefined);
       }
     }
@@ -829,12 +830,12 @@ export async function runAndroidBenchmark(
       for (const variant of VARIANTS) {
         onUpdate?.({ content: [{ type: "text", text: `Measuring ${variant.name} sample ${i + 1}/${samples}${baselineApks ? " with paired baseline" : ""}` }] });
         if (baselineApks) {
-          await installApk(pi, serial, baselineApks[variant.id]!, signal);
+          await installApk(pi, serial, baselineApks[variant.id]!, variant.packageName, signal);
           const baselineSample = await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline"), i, perfettoConfigPath, perfettoCaptureMode, signal);
           pairedBaselineSampleMap.get(variant.id)!.push(toAndroidSample(baselineSample));
         }
 
-        await installApk(pi, serial, candidateApks[variant.id]!, signal);
+        await installApk(pi, serial, candidateApks[variant.id]!, variant.packageName, signal);
         const sample = await runVariantSample(pi, serial, variant, artifactRoot, artifactGroup, i, perfettoConfigPath, perfettoCaptureMode, signal);
         rawLines.push(sample.raw);
         sampleMap.get(variant.id)!.push(toAndroidSample(sample));
