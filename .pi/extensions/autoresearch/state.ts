@@ -51,6 +51,7 @@ export interface RunConfig {
   androidBtraceDurationSeconds?: number;
   androidBtraceSampleIntervalNs?: number;
   androidInterleavedBaseline?: boolean;
+  userInstructions?: string;
 }
 
 export interface BenchmarkSample {

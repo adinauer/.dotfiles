@@ -130,10 +130,10 @@ function helpText(): string {
   ].join("\n");
 }
 
-async function launchWorkerPane(pi: ExtensionAPI, worktreePath: string): Promise<{ launched: boolean; paneId?: string; command: string; reason?: string }> {
-  const prompt = [
+async function launchWorkerPane(pi: ExtensionAPI, worktreePath: string, userInstructions?: string): Promise<{ launched: boolean; paneId?: string; command: string; reason?: string }> {
+  const promptLines = [
     "Start the autoresearch batch now.",
-    "Read autoresearch.md first, especially Referenced Previous Attempts, then run the experiment loop:",
+    "Read autoresearch.md first, especially Referenced Previous Attempts and User Instructions, then run the experiment loop:",
     "Each attempt starts from the baseline commit; do not stack changes on top of previous winners.",
     "1. make one targeted SDK optimization change from the baseline state",
     "2. call run_experiment",
@@ -142,7 +142,11 @@ async function launchWorkerPane(pi: ExtensionAPI, worktreePath: string): Promise
     "Focus on new optimization ideas that have not already been tried in referenced previous runs.",
     "The extension maintains autoresearch-report.html automatically; do not hand-write the HTML report.",
     "When the batch is complete, update autoresearch.md, write autoresearch.ideas.md, summarize findings, and stop.",
-  ].join("\n");
+  ];
+  if (userInstructions) {
+    promptLines.push("", "The user provided these specific instructions — follow them closely:", userInstructions);
+  }
+  const prompt = promptLines.join("\n");
 
   const command = [
     "pi",
@@ -423,7 +427,7 @@ async function promptForReferenceRuns(ctx: any, inferredInputs: string[], wantsL
   return selected ? [selected.path] : [];
 }
 
-async function resolveStartInputs(pi: ExtensionAPI, parsed: ParsedArgs, ctx: any): Promise<{ repoInput: string; baselineRef: string; referenceRunInputs: string[]; scenario: ScenarioDefinition; shouldConfirm: boolean } | null> {
+async function resolveStartInputs(pi: ExtensionAPI, parsed: ParsedArgs, ctx: any): Promise<{ repoInput: string; baselineRef: string; referenceRunInputs: string[]; scenario: ScenarioDefinition; shouldConfirm: boolean; userInstructions?: string } | null> {
   const text = freeformText(parsed);
   const hasFreeform = text.length > 0;
   const repoFromOption = typeof parsed.options.repo === "string" ? parsed.options.repo : null;
@@ -457,7 +461,7 @@ async function resolveStartInputs(pi: ExtensionAPI, parsed: ParsedArgs, ctx: any
     referenceRunInputs = latest[0] ? [latest[0].path] : [];
   }
 
-  return { repoInput: repo, baselineRef, referenceRunInputs, scenario, shouldConfirm: interactiveResolve };
+  return { repoInput: repo, baselineRef, referenceRunInputs, scenario, shouldConfirm: interactiveResolve, userInstructions: text || undefined };
 }
 
 async function writeRunReadme(config: RunConfig, baseline: BenchmarkResult): Promise<void> {
@@ -510,7 +514,7 @@ ${formatMetricSummary(baseline)}
 
 The benchmark harness and state live under \`.autoresearch/\`. Android raw traces/artifacts live under the artifact root. Keep SDK diffs focused on production code changes. Do not stack a new candidate on top of a previously kept candidate.
 
-## Referenced Previous Attempts
+${config.userInstructions ? `## User Instructions\n\n${config.userInstructions}\n\n` : ``}## Referenced Previous Attempts
 
 ${formatReferenceRunContext(config.referenceRuns ?? [])}
 
@@ -644,7 +648,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; variants are measured in an interleaved order, and candidate runs rerun the baseline per variant sample for paired comparison. Every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
       : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured.";
     return {
-      systemPrompt: `${event.systemPrompt}\n\n# Autoresearch Run Context\nYou are in an autoresearch worktree. ${scenarioLine} Read autoresearch.md, modify SDK code only, then use run_experiment and log_experiment for each candidate. Each candidate must be an independent patch against baseline ${config?.baselineSha ?? "unknown"}; do not stack changes on top of previous winners. log_experiment commits every attempt on its own branch, then switches to a fresh baseline branch for the next attempt. Current run: ${config?.runId ?? "unknown"}. Experiments: ${count}/${config?.batchLimit ?? "?"}. Next attempt ID: ${nextAttemptId}. Current best standalone candidate: ${best ? formatMetricSummary(best) : "unknown"}.\n\nReferenced previous attempts to avoid repeating:\n${referenceContext}\n\nFocus on new optimization ideas that are not already represented above. Stop and summarize when log_experiment reports batch completion.`,
+      systemPrompt: `${event.systemPrompt}\n\n# Autoresearch Run Context\nYou are in an autoresearch worktree. ${scenarioLine} Read autoresearch.md, modify SDK code only, then use run_experiment and log_experiment for each candidate. Each candidate must be an independent patch against baseline ${config?.baselineSha ?? "unknown"}; do not stack changes on top of previous winners. log_experiment commits every attempt on its own branch, then switches to a fresh baseline branch for the next attempt. Current run: ${config?.runId ?? "unknown"}. Experiments: ${count}/${config?.batchLimit ?? "?"}. Next attempt ID: ${nextAttemptId}. Current best standalone candidate: ${best ? formatMetricSummary(best) : "unknown"}.\n\nReferenced previous attempts to avoid repeating:\n${referenceContext}\n\n${config?.userInstructions ? `User instructions (follow closely):\n${config.userInstructions}\n\n` : ``}Focus on new optimization ideas that are not already represented above. Stop and summarize when log_experiment reports batch completion.`,
     };
   });
 
@@ -759,6 +763,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         androidBtraceDurationSeconds: scenario.runnerType === "android-init-perfetto" ? 8 : undefined,
         androidBtraceSampleIntervalNs: scenario.runnerType === "android-init-perfetto" ? 1_000_000 : undefined,
         androidInterleavedBaseline: scenario.runnerType === "android-init-perfetto" ? true : undefined,
+        userInstructions: startInputs.userInstructions,
       };
 
       await ensureDir(runPaths(worktreePath).stateDir);
@@ -780,7 +785,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const firstAttemptBranchName = attemptBranchName(config, firstAttemptId);
       await switchToAttemptBranch(pi, worktreePath, firstAttemptBranchName, baselineSha, ctx.signal);
       activeConfig = config;
-      const workerLaunch = parsed.options["no-worker"] === true ? null : await launchWorkerPane(pi, worktreePath);
+      const workerLaunch = parsed.options["no-worker"] === true ? null : await launchWorkerPane(pi, worktreePath, config.userInstructions);
       const workerLine = workerLaunch == null
         ? "Worker: not launched (--no-worker)"
         : workerLaunch.launched
