@@ -45,10 +45,15 @@ function formatMs(value: number): string {
 }
 
 function titleFromSummary(summary: string): string {
-  const cleaned = summary.replace(/\s+/g, " ").trim();
+  let cleaned = summary.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "Candidate change";
+  // Strip run-id prefix from combined reports: [20260602t04021] ...
+  cleaned = cleaned.replace(/^\[[^\]]+\]\s*/, "");
+  // Strip leading attempt id and parenthetical: AR-56 (redo of AR-50 ...): 
+  cleaned = cleaned.replace(/^AR-\d+\s*(?:\([^)]*\))?:?\s*/i, "");
   if (!cleaned) return "Candidate change";
   const firstSentence = cleaned.match(/^(.+?[.!?])\s/)?.[1] ?? cleaned;
-  return firstSentence.replace(/[.!?]$/, "").slice(0, 110);
+  return firstSentence.replace(/[.!?]$/, "").slice(0, 300);
 }
 
 function statusClass(status: string): string {
@@ -363,6 +368,8 @@ function boxTitle(label: string, bp: BoxPlotStats, unit: string): string {
   return `${label}\nMedian: ${fmtVal(bp.median, unit)}  Mean: ${fmtVal(bp.mean, unit)}\nQ1: ${fmtVal(bp.q1, unit)}  Q3: ${fmtVal(bp.q3, unit)}\nMin: ${fmtVal(bp.min, unit)}  Max: ${fmtVal(bp.max, unit)}\nSamples: ${bp.values.length}`;
 }
 
+let chartIdCounter = 0;
+
 function renderDistributionChart(variantName: string, entries: ChartEntry[], unit: string): string {
   const allValues: number[] = [];
   for (const e of entries) {
@@ -371,108 +378,22 @@ function renderDistributionChart(variantName: string, entries: ChartEntry[], uni
   }
   if (allValues.length === 0) return "";
 
-  const dataMin = Math.min(...allValues);
-  const dataMax = Math.max(...allValues);
-  const padding = (dataMax - dataMin) * 0.1 || 1;
-  const yMin = dataMin - padding;
-  const yMax = dataMax + padding;
-  const yRange = yMax - yMin;
-
-  const marginLeft = 70;
-  const marginRight = 16;
-  const marginTop = 10;
-  const marginBottom = 50;
-  const groupWidth = 60;
-  const groupGap = 12;
-  const chartWidth = marginLeft + entries.length * (groupWidth + groupGap) + marginRight;
-  const chartHeight = 260;
-  const plotH = chartHeight - marginTop - marginBottom;
-
-  const y = (v: number) => marginTop + plotH - ((v - yMin) / yRange) * plotH;
-
-  // Y-axis grid lines
-  const yTicks = 5;
-  let gridLines = "";
-  for (let i = 0; i <= yTicks; i++) {
-    const val = yMin + (yRange * i) / yTicks;
-    const py = y(val);
-    const label = unit === "ms" ? val.toFixed(0) : (val / 1000).toFixed(0) + "K";
-    gridLines += `<line x1="${marginLeft}" x2="${chartWidth - marginRight}" y1="${py}" y2="${py}" stroke="rgba(255,255,255,.08)" />`;
-    gridLines += `<text x="${marginLeft - 8}" y="${py + 4}" text-anchor="end" fill="#7f8aa8" font-size="11">${label}</text>`;
-  }
-
-  let boxes = "";
+  const chartId = `dist-chart-${chartIdCounter++}`;
   const decisionColor = (d: string) => d === "keep" ? "#62e6a8" : d === "crash" ? "#ff718d" : d === "discard" ? "#ff718d" : "#69d7ff";
 
-  entries.forEach((entry, i) => {
-    const gx = marginLeft + i * (groupWidth + groupGap);
-    const hasPaired = !!entry.pairedBaseline;
-    const boxW = hasPaired ? 22 : 36;
-    const bx = hasPaired ? gx + 4 : gx + (groupWidth - boxW) / 2;
-    const cx = hasPaired ? gx + groupWidth - boxW - 4 : bx;
+  const labels = entries.map((e) => e.label);
+  const candidateData = entries.map((e) => e.candidate ? { min: e.candidate.min, q1: e.candidate.q1, median: e.candidate.median, q3: e.candidate.q3, max: e.candidate.max, mean: e.candidate.mean, items: e.candidate.values } : null);
+  const baselineData = entries.map((e) => e.pairedBaseline ? { min: e.pairedBaseline.min, q1: e.pairedBaseline.q1, median: e.pairedBaseline.median, q3: e.pairedBaseline.q3, max: e.pairedBaseline.max, mean: e.pairedBaseline.mean, items: e.pairedBaseline.values } : null);
+  const colors = entries.map((e) => decisionColor(e.decision));
+  const hasBaseline = baselineData.some((d) => d !== null);
 
-    // Paired baseline box (lighter, left side)
-    if (entry.pairedBaseline) {
-      const bp = entry.pairedBaseline;
-      const midX = bx + boxW / 2;
-      const tt = escapeHtml(boxTitle(`${entry.label} paired baseline`, bp, unit));
-      boxes += `<g><title>${tt}</title>`;
-      boxes += `<line x1="${midX}" x2="${midX}" y1="${y(bp.max)}" y2="${y(bp.min)}" stroke="rgba(105,215,255,.35)" stroke-width="1" />`;
-      boxes += `<line x1="${bx + 4}" x2="${bx + boxW - 4}" y1="${y(bp.max)}" y2="${y(bp.max)}" stroke="rgba(105,215,255,.35)" stroke-width="1" />`;
-      boxes += `<line x1="${bx + 4}" x2="${bx + boxW - 4}" y1="${y(bp.min)}" y2="${y(bp.min)}" stroke="rgba(105,215,255,.35)" stroke-width="1" />`;
-      boxes += `<rect x="${bx}" y="${y(bp.q3)}" width="${boxW}" height="${Math.max(1, y(bp.q1) - y(bp.q3))}" rx="3" fill="rgba(105,215,255,.12)" stroke="rgba(105,215,255,.35)" stroke-width="1" />`;
-      boxes += `<line x1="${bx}" x2="${bx + boxW}" y1="${y(bp.median)}" y2="${y(bp.median)}" stroke="rgba(105,215,255,.6)" stroke-width="2" />`;
-      boxes += `<polygon points="${midX},${y(bp.mean) - 4} ${midX + 4},${y(bp.mean)} ${midX},${y(bp.mean) + 4} ${midX - 4},${y(bp.mean)}" fill="rgba(105,215,255,.5)" />`;
-      bp.values.forEach((v, si) => {
-        const jitter = (si % 3 - 1) * 3;
-        boxes += `<circle cx="${midX + jitter}" cy="${y(v)}" r="2" fill="rgba(105,215,255,.3)"><title>${escapeHtml(fmtVal(v, unit))}</title></circle>`;
-      });
-      boxes += `</g>`;
-    }
-
-    // Candidate box
-    if (entry.candidate) {
-      const cp = entry.candidate;
-      const col = decisionColor(entry.decision);
-      const midX = cx + boxW / 2;
-      const tt = escapeHtml(boxTitle(`${entry.label} candidate`, cp, unit));
-      boxes += `<g><title>${tt}</title>`;
-      boxes += `<line x1="${midX}" x2="${midX}" y1="${y(cp.max)}" y2="${y(cp.min)}" stroke="${col}" stroke-width="1" opacity=".5" />`;
-      boxes += `<line x1="${cx + 4}" x2="${cx + boxW - 4}" y1="${y(cp.max)}" y2="${y(cp.max)}" stroke="${col}" stroke-width="1" opacity=".5" />`;
-      boxes += `<line x1="${cx + 4}" x2="${cx + boxW - 4}" y1="${y(cp.min)}" y2="${y(cp.min)}" stroke="${col}" stroke-width="1" opacity=".5" />`;
-      boxes += `<rect x="${cx}" y="${y(cp.q3)}" width="${boxW}" height="${Math.max(1, y(cp.q1) - y(cp.q3))}" rx="3" fill="${col}" fill-opacity=".18" stroke="${col}" stroke-width="1.5" />`;
-      boxes += `<line x1="${cx}" x2="${cx + boxW}" y1="${y(cp.median)}" y2="${y(cp.median)}" stroke="${col}" stroke-width="2.5" />`;
-      boxes += `<polygon points="${midX},${y(cp.mean) - 4} ${midX + 4},${y(cp.mean)} ${midX},${y(cp.mean) + 4} ${midX - 4},${y(cp.mean)}" fill="${col}" opacity=".7" />`;
-      cp.values.forEach((v, si) => {
-        const jitter = (si % 3 - 1) * 3;
-        boxes += `<circle cx="${midX + jitter}" cy="${y(v)}" r="2.5" fill="${col}" opacity=".45"><title>${escapeHtml(fmtVal(v, unit))}</title></circle>`;
-      });
-      boxes += `</g>`;
-    }
-
-    // X-axis label
-    const labelX = gx + groupWidth / 2;
-    const labelY = chartHeight - marginBottom + 16;
-    boxes += `<text x="${labelX}" y="${labelY}" text-anchor="middle" fill="${entry.decision === "keep" ? "#62e6a8" : "#aeb9d6"}" font-size="10" font-weight="${entry.decision === "keep" ? "800" : "400"}" transform="rotate(-35 ${labelX} ${labelY})">${escapeHtml(entry.label)}</text>`;
-  });
+  const chartData = JSON.stringify({ labels, candidateData, baselineData, colors, hasBaseline, unit });
 
   return `
     <div class="dist-chart">
       <h3>${escapeHtml(variantName)}</h3>
-      <div class="dist-chart-scroll">
-        <svg width="${chartWidth}" height="${chartHeight}" viewBox="0 0 ${chartWidth} ${chartHeight}" xmlns="http://www.w3.org/2000/svg" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
-          ${gridLines}
-          <line x1="${marginLeft}" x2="${marginLeft}" y1="${marginTop}" y2="${chartHeight - marginBottom}" stroke="rgba(255,255,255,.12)" />
-          ${boxes}
-        </svg>
-      </div>
-      <div class="dist-legend">
-        <span><svg width="12" height="12"><rect x="1" y="1" width="10" height="10" rx="2" fill="rgba(105,215,255,.12)" stroke="rgba(105,215,255,.35)" /></svg> Paired baseline</span>
-        <span><svg width="12" height="12"><rect x="1" y="1" width="10" height="10" rx="2" fill="rgba(98,230,168,.18)" stroke="#62e6a8" /></svg> Kept</span>
-        <span><svg width="12" height="12"><rect x="1" y="1" width="10" height="10" rx="2" fill="rgba(255,113,141,.18)" stroke="#ff718d" /></svg> Discarded/crashed</span>
-        <span><svg width="12" height="12"><rect x="1" y="1" width="10" height="10" rx="2" fill="rgba(105,215,255,.18)" stroke="#69d7ff" /></svg> Baseline</span>
-        <span>◆ = mean · ─ = median · box = IQR · whiskers = min/max · dots = samples</span>
-      </div>
+      <div class="dist-chart-scroll"><canvas id="${chartId}"></canvas></div>
+      <script type="application/json" id="${chartId}-data">${chartData}<\/script>
     </div>`;
 }
 
@@ -591,6 +512,7 @@ function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult, knownC
 }
 
 export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?: AbortSignal): Promise<string> {
+  chartIdCounter = 0;
   const paths = runPaths(root);
   const config = await readJson<RunConfig>(paths.config);
   const baseline = await readJson<BenchmarkResult>(paths.baseline);
@@ -716,11 +638,13 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
     tr.ctx td { color:#eef7ff; }
     .empty-patch { margin:0; padding:18px; color:var(--muted); }
     .dist-chart { margin:22px 0 0; } .dist-chart h3 { margin:0 0 8px; font-size:15px; }
-    .attempt-charts { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:12px; margin:14px 0; }
-    .dist-chart-scroll { overflow-x:auto; padding-bottom:8px; }
+    .attempt-charts { display:grid; grid-template-columns:repeat(2, 1fr); gap:14px; margin:14px 0; }
+    .dist-chart-scroll { overflow-x:auto; padding-bottom:8px; min-height:350px; }
     .dist-legend { display:flex; flex-wrap:wrap; gap:14px; margin:8px 0 0; color:var(--muted); font-size:12px; } .dist-legend span { display:inline-flex; align-items:center; gap:5px; } .dist-legend svg { flex-shrink:0; vertical-align:middle; }
     @media (max-width: 980px) { .layout { grid-template-columns:1fr; } aside { position:relative; height:auto; } .quick-stats, .metrics, .explain-grid { grid-template-columns:1fr; } main { width:calc(100% - 28px); padding-top:18px; } }
   </style>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@sgratzl/chartjs-chart-boxplot@4/build/index.umd.min.js"></script>
 </head>
 <body>
   <div class="layout">
@@ -756,6 +680,88 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
       tabs.querySelectorAll('.tab-button').forEach((item) => item.classList.toggle('active', item === button));
       const target = button.getAttribute('data-tab-target');
       tabs.querySelectorAll('.tab-panel').forEach((panel) => panel.classList.toggle('active', panel.id === target));
+    });
+  </script>
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      document.querySelectorAll('canvas[id^="dist-chart-"]').forEach((canvas) => {
+        const dataEl = document.getElementById(canvas.id + '-data');
+        if (!dataEl) return;
+        const d = JSON.parse(dataEl.textContent);
+        const datasets = [];
+        if (d.hasBaseline) {
+          datasets.push({
+            label: 'Paired baseline',
+            data: d.baselineData.map((b) => b ? b.items : null),
+            minStats: 'min',
+            maxStats: 'max',
+            backgroundColor: 'rgba(105,215,255,.15)',
+            borderColor: 'rgba(105,215,255,.5)',
+            borderWidth: 1,
+            meanBackgroundColor: 'rgba(105,215,255,.6)',
+            meanBorderColor: 'rgba(105,215,255,.6)',
+            meanRadius: 4,
+            medianColor: 'rgba(105,215,255,.8)',
+            itemRadius: 2,
+            itemBackgroundColor: 'rgba(105,215,255,.3)',
+          });
+        }
+        datasets.push({
+          label: 'Candidate',
+          data: d.candidateData.map((c) => c ? c.items : null),
+          minStats: 'min',
+          maxStats: 'max',
+          backgroundColor: d.colors.map((c) => c + '30'),
+          borderColor: d.colors,
+          borderWidth: 1.5,
+          meanBackgroundColor: d.colors.map((c) => c + 'B0'),
+          meanBorderColor: d.colors,
+          meanRadius: 4,
+          medianColor: d.colors,
+          itemRadius: 3,
+          itemBackgroundColor: d.colors.map((c) => c + '70'),
+        });
+        new Chart(canvas, {
+          type: 'boxplot',
+          data: { labels: d.labels, datasets },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            interaction: { mode: 'nearest', axis: 'x', intersect: false },
+            plugins: {
+              legend: { display: d.hasBaseline, labels: { color: '#aeb9d6', font: { size: 11 } } },
+              tooltip: {
+                backgroundColor: '#18223f',
+                titleColor: '#f8fbff',
+                bodyColor: '#aeb9d6',
+                borderColor: 'rgba(255,255,255,.14)',
+                borderWidth: 1,
+                padding: 12,
+                callbacks: {
+                  label: function(ctx) {
+                    const raw = ctx.parsed || ctx.raw;
+                    if (!raw || typeof raw !== 'object') return null;
+                    if (raw.median == null && raw.min == null) return null;
+                    const u = d.unit;
+                    const fmt = (v) => v == null ? 'n/a' : u === 'ms' ? v.toFixed(1) + 'ms' : Math.round(v).toLocaleString() + 'B';
+                    return [
+                      ctx.dataset.label + ': ' + d.labels[ctx.dataIndex],
+                      'Median: ' + fmt(raw.median) + '  Mean: ' + fmt(raw.mean),
+                      'Q1: ' + fmt(raw.q1) + '  Q3: ' + fmt(raw.q3),
+                      'Min: ' + fmt(raw.min) + '  Max: ' + fmt(raw.max),
+                      'Samples: ' + (raw.items || []).length,
+                    ];
+                  }
+                }
+              }
+            },
+            scales: {
+              x: { ticks: { color: '#aeb9d6', font: { size: 10 }, maxRotation: 45, minRotation: 25 }, grid: { color: 'rgba(255,255,255,.06)' } },
+              y: { beginAtZero: false, ticks: { color: '#7f8aa8', font: { size: 11 }, callback: function(v) { return d.unit === 'ms' ? v + '' : (v/1000).toFixed(0) + 'K'; } }, grid: { color: 'rgba(255,255,255,.06)' } },
+            },
+          },
+        });
+      });
     });
   </script>
 </body>
