@@ -269,7 +269,274 @@ function renderMetrics(attempt: ReportAttempt, baseline: BenchmarkResult): strin
         <div><span>GC</span><strong>${result.metrics.gcCount} / ${result.metrics.gcTimeMs.toFixed(1)}ms</strong><em>count ${baselineDelta(attempt, baseline, "gcCount")}, time ${baselineDelta(attempt, baseline, "gcTimeMs")} vs baseline</em></div>`;
 }
 
-function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult, knownChanges: Set<string>): string {
+interface BoxPlotStats {
+  min: number;
+  q1: number;
+  median: number;
+  q3: number;
+  max: number;
+  mean: number;
+  values: number[];
+}
+
+function computeBoxPlot(values: number[]): BoxPlotStats | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const n = sorted.length;
+  const mid = Math.floor(n / 2);
+  const median = n % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  const lowerHalf = sorted.slice(0, mid);
+  const upperHalf = n % 2 ? sorted.slice(mid + 1) : sorted.slice(mid);
+  const q1mid = Math.floor(lowerHalf.length / 2);
+  const q1 = lowerHalf.length % 2 ? lowerHalf[q1mid]! : lowerHalf.length ? (lowerHalf[q1mid - 1]! + lowerHalf[q1mid]!) / 2 : median;
+  const q3mid = Math.floor(upperHalf.length / 2);
+  const q3 = upperHalf.length % 2 ? upperHalf[q3mid]! : upperHalf.length ? (upperHalf[q3mid - 1]! + upperHalf[q3mid]!) / 2 : median;
+  const mean = values.reduce((s, v) => s + v, 0) / n;
+  return { min: sorted[0]!, q1, median, q3, max: sorted[n - 1]!, mean, values: sorted };
+}
+
+interface ChartEntry {
+  label: string;
+  decision: string;
+  candidate: BoxPlotStats | null;
+  pairedBaseline: BoxPlotStats | null;
+}
+
+interface MetricDef {
+  key: string;
+  name: string;
+  unit: string;
+  candidateExtract: (variant: any) => number[];
+  baselineExtract: (variant: any) => number[];
+}
+
+const ANDROID_METRICS: MetricDef[] = [
+  { key: "duration", name: "Startup duration", unit: "ms",
+    candidateExtract: (v) => v.samples?.map((s: any) => s.durationMs as number) ?? [],
+    baselineExtract: (v) => v.pairedBaselineSamples?.map((s: any) => s.durationMs as number) ?? [] },
+  { key: "firstCapture", name: "First capture", unit: "ms",
+    candidateExtract: (v) => v.samples?.map((s: any) => s.firstCaptureMs as number).filter(Number.isFinite) ?? [],
+    baselineExtract: (v) => v.pairedBaselineSamples?.map((s: any) => s.firstCaptureMs as number).filter(Number.isFinite) ?? [] },
+];
+
+const JVM_METRICS: MetricDef[] = [
+  { key: "alloc", name: "Allocation", unit: "bytes",
+    candidateExtract: (v) => v.samples?.map((s: any) => s.allocatedBytes as number) ?? [],
+    baselineExtract: () => [] },
+  { key: "cpu", name: "CPU time", unit: "ms",
+    candidateExtract: (v) => v.samples?.map((s: any) => s.cpuTimeMs as number) ?? [],
+    baselineExtract: () => [] },
+  { key: "wall", name: "Wall time", unit: "ms",
+    candidateExtract: (v) => v.samples?.map((s: any) => s.wallTimeMs as number) ?? [],
+    baselineExtract: () => [] },
+  { key: "gcTime", name: "GC time", unit: "ms",
+    candidateExtract: (v) => v.samples?.map((s: any) => s.gcTimeMs as number) ?? [],
+    baselineExtract: () => [] },
+];
+
+function metricsForResult(result: BenchmarkResult): MetricDef[] {
+  if (result.android) return ANDROID_METRICS;
+  if (result.jvm) return JVM_METRICS;
+  return [];
+}
+
+function buildChartEntries(attempts: ReportAttempt[], variantId: string, metric: MetricDef): ChartEntry[] {
+  return attempts.map((attempt) => {
+    const variant = attempt.result.android?.variants.find((v) => v.id === variantId)
+      ?? attempt.result.jvm?.variants.find((v) => v.id === variantId);
+    if (!variant) return { label: attempt.id, decision: attempt.status, candidate: null, pairedBaseline: null };
+    return {
+      label: attempt.id,
+      decision: attempt.status,
+      candidate: computeBoxPlot(metric.candidateExtract(variant)),
+      pairedBaseline: computeBoxPlot(metric.baselineExtract(variant)),
+    };
+  });
+}
+
+function fmtVal(v: number, unit: string): string {
+  if (unit === "bytes") return `${Math.round(v).toLocaleString()}B`;
+  return `${v.toFixed(1)}${unit}`;
+}
+
+function boxTitle(label: string, bp: BoxPlotStats, unit: string): string {
+  return `${label}\nMedian: ${fmtVal(bp.median, unit)}  Mean: ${fmtVal(bp.mean, unit)}\nQ1: ${fmtVal(bp.q1, unit)}  Q3: ${fmtVal(bp.q3, unit)}\nMin: ${fmtVal(bp.min, unit)}  Max: ${fmtVal(bp.max, unit)}\nSamples: ${bp.values.length}`;
+}
+
+function renderDistributionChart(variantName: string, entries: ChartEntry[], unit: string): string {
+  const allValues: number[] = [];
+  for (const e of entries) {
+    if (e.candidate) allValues.push(...e.candidate.values);
+    if (e.pairedBaseline) allValues.push(...e.pairedBaseline.values);
+  }
+  if (allValues.length === 0) return "";
+
+  const dataMin = Math.min(...allValues);
+  const dataMax = Math.max(...allValues);
+  const padding = (dataMax - dataMin) * 0.1 || 1;
+  const yMin = dataMin - padding;
+  const yMax = dataMax + padding;
+  const yRange = yMax - yMin;
+
+  const marginLeft = 70;
+  const marginRight = 16;
+  const marginTop = 10;
+  const marginBottom = 50;
+  const groupWidth = 60;
+  const groupGap = 12;
+  const chartWidth = marginLeft + entries.length * (groupWidth + groupGap) + marginRight;
+  const chartHeight = 260;
+  const plotH = chartHeight - marginTop - marginBottom;
+
+  const y = (v: number) => marginTop + plotH - ((v - yMin) / yRange) * plotH;
+
+  // Y-axis grid lines
+  const yTicks = 5;
+  let gridLines = "";
+  for (let i = 0; i <= yTicks; i++) {
+    const val = yMin + (yRange * i) / yTicks;
+    const py = y(val);
+    const label = unit === "ms" ? val.toFixed(0) : (val / 1000).toFixed(0) + "K";
+    gridLines += `<line x1="${marginLeft}" x2="${chartWidth - marginRight}" y1="${py}" y2="${py}" stroke="rgba(255,255,255,.08)" />`;
+    gridLines += `<text x="${marginLeft - 8}" y="${py + 4}" text-anchor="end" fill="#7f8aa8" font-size="11">${label}</text>`;
+  }
+
+  let boxes = "";
+  const decisionColor = (d: string) => d === "keep" ? "#62e6a8" : d === "crash" ? "#ff718d" : d === "discard" ? "#ff718d" : "#69d7ff";
+
+  entries.forEach((entry, i) => {
+    const gx = marginLeft + i * (groupWidth + groupGap);
+    const hasPaired = !!entry.pairedBaseline;
+    const boxW = hasPaired ? 22 : 36;
+    const bx = hasPaired ? gx + 4 : gx + (groupWidth - boxW) / 2;
+    const cx = hasPaired ? gx + groupWidth - boxW - 4 : bx;
+
+    // Paired baseline box (lighter, left side)
+    if (entry.pairedBaseline) {
+      const bp = entry.pairedBaseline;
+      const midX = bx + boxW / 2;
+      const tt = escapeHtml(boxTitle(`${entry.label} paired baseline`, bp, unit));
+      boxes += `<g><title>${tt}</title>`;
+      boxes += `<line x1="${midX}" x2="${midX}" y1="${y(bp.max)}" y2="${y(bp.min)}" stroke="rgba(105,215,255,.35)" stroke-width="1" />`;
+      boxes += `<line x1="${bx + 4}" x2="${bx + boxW - 4}" y1="${y(bp.max)}" y2="${y(bp.max)}" stroke="rgba(105,215,255,.35)" stroke-width="1" />`;
+      boxes += `<line x1="${bx + 4}" x2="${bx + boxW - 4}" y1="${y(bp.min)}" y2="${y(bp.min)}" stroke="rgba(105,215,255,.35)" stroke-width="1" />`;
+      boxes += `<rect x="${bx}" y="${y(bp.q3)}" width="${boxW}" height="${Math.max(1, y(bp.q1) - y(bp.q3))}" rx="3" fill="rgba(105,215,255,.12)" stroke="rgba(105,215,255,.35)" stroke-width="1" />`;
+      boxes += `<line x1="${bx}" x2="${bx + boxW}" y1="${y(bp.median)}" y2="${y(bp.median)}" stroke="rgba(105,215,255,.6)" stroke-width="2" />`;
+      boxes += `<polygon points="${midX},${y(bp.mean) - 4} ${midX + 4},${y(bp.mean)} ${midX},${y(bp.mean) + 4} ${midX - 4},${y(bp.mean)}" fill="rgba(105,215,255,.5)" />`;
+      bp.values.forEach((v, si) => {
+        const jitter = (si % 3 - 1) * 3;
+        boxes += `<circle cx="${midX + jitter}" cy="${y(v)}" r="2" fill="rgba(105,215,255,.3)"><title>${escapeHtml(fmtVal(v, unit))}</title></circle>`;
+      });
+      boxes += `</g>`;
+    }
+
+    // Candidate box
+    if (entry.candidate) {
+      const cp = entry.candidate;
+      const col = decisionColor(entry.decision);
+      const midX = cx + boxW / 2;
+      const tt = escapeHtml(boxTitle(`${entry.label} candidate`, cp, unit));
+      boxes += `<g><title>${tt}</title>`;
+      boxes += `<line x1="${midX}" x2="${midX}" y1="${y(cp.max)}" y2="${y(cp.min)}" stroke="${col}" stroke-width="1" opacity=".5" />`;
+      boxes += `<line x1="${cx + 4}" x2="${cx + boxW - 4}" y1="${y(cp.max)}" y2="${y(cp.max)}" stroke="${col}" stroke-width="1" opacity=".5" />`;
+      boxes += `<line x1="${cx + 4}" x2="${cx + boxW - 4}" y1="${y(cp.min)}" y2="${y(cp.min)}" stroke="${col}" stroke-width="1" opacity=".5" />`;
+      boxes += `<rect x="${cx}" y="${y(cp.q3)}" width="${boxW}" height="${Math.max(1, y(cp.q1) - y(cp.q3))}" rx="3" fill="${col}" fill-opacity=".18" stroke="${col}" stroke-width="1.5" />`;
+      boxes += `<line x1="${cx}" x2="${cx + boxW}" y1="${y(cp.median)}" y2="${y(cp.median)}" stroke="${col}" stroke-width="2.5" />`;
+      boxes += `<polygon points="${midX},${y(cp.mean) - 4} ${midX + 4},${y(cp.mean)} ${midX},${y(cp.mean) + 4} ${midX - 4},${y(cp.mean)}" fill="${col}" opacity=".7" />`;
+      cp.values.forEach((v, si) => {
+        const jitter = (si % 3 - 1) * 3;
+        boxes += `<circle cx="${midX + jitter}" cy="${y(v)}" r="2.5" fill="${col}" opacity=".45"><title>${escapeHtml(fmtVal(v, unit))}</title></circle>`;
+      });
+      boxes += `</g>`;
+    }
+
+    // X-axis label
+    const labelX = gx + groupWidth / 2;
+    const labelY = chartHeight - marginBottom + 16;
+    boxes += `<text x="${labelX}" y="${labelY}" text-anchor="middle" fill="${entry.decision === "keep" ? "#62e6a8" : "#aeb9d6"}" font-size="10" font-weight="${entry.decision === "keep" ? "800" : "400"}" transform="rotate(-35 ${labelX} ${labelY})">${escapeHtml(entry.label)}</text>`;
+  });
+
+  return `
+    <div class="dist-chart">
+      <h3>${escapeHtml(variantName)}</h3>
+      <div class="dist-chart-scroll">
+        <svg width="${chartWidth}" height="${chartHeight}" viewBox="0 0 ${chartWidth} ${chartHeight}" xmlns="http://www.w3.org/2000/svg" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+          ${gridLines}
+          <line x1="${marginLeft}" x2="${marginLeft}" y1="${marginTop}" y2="${chartHeight - marginBottom}" stroke="rgba(255,255,255,.12)" />
+          ${boxes}
+        </svg>
+      </div>
+      <div class="dist-legend">
+        <span><svg width="12" height="12"><rect x="1" y="1" width="10" height="10" rx="2" fill="rgba(105,215,255,.12)" stroke="rgba(105,215,255,.35)" /></svg> Paired baseline</span>
+        <span><svg width="12" height="12"><rect x="1" y="1" width="10" height="10" rx="2" fill="rgba(98,230,168,.18)" stroke="#62e6a8" /></svg> Kept</span>
+        <span><svg width="12" height="12"><rect x="1" y="1" width="10" height="10" rx="2" fill="rgba(255,113,141,.18)" stroke="#ff718d" /></svg> Discarded/crashed</span>
+        <span><svg width="12" height="12"><rect x="1" y="1" width="10" height="10" rx="2" fill="rgba(105,215,255,.18)" stroke="#69d7ff" /></svg> Baseline</span>
+        <span>◆ = mean · ─ = median · box = IQR · whiskers = min/max · dots = samples</span>
+      </div>
+    </div>`;
+}
+
+function discoverVariants(attempts: ReportAttempt[]): { id: string; name: string }[] {
+  const first = attempts.find((a) => a.result.android?.variants.length || a.result.jvm?.variants.length);
+  if (!first) return [];
+  return (first.result.android?.variants ?? first.result.jvm?.variants ?? []).map((v) => ({ id: v.id, name: v.name }));
+}
+
+function renderDistributionCharts(attempts: ReportAttempt[]): string {
+  const variants = discoverVariants(attempts);
+  const metrics = metricsForResult(attempts[0]?.result ?? {} as any);
+  if (variants.length === 0 || metrics.length === 0) return "";
+
+  const charts = variants.flatMap((variant) =>
+    metrics.map((metric) => {
+      const entries = buildChartEntries(attempts, variant.id, metric);
+      return renderDistributionChart(`${variant.name} — ${metric.name}`, entries, metric.unit);
+    })
+  ).filter(Boolean);
+
+  if (charts.length === 0) return "";
+  return `
+    <section class="hero" id="distributions">
+      <div class="eyebrow">Sample distributions</div>
+      <h2>Per-attempt sample spread</h2>
+      <p class="lead">Box plots show IQR (box), median (line), mean (diamond), min/max (whiskers), and individual sample dots. Paired baseline shown alongside each candidate when interleaved measurement is enabled.</p>
+      ${charts.join("\n")}
+    </section>`;
+}
+
+function referencedAttemptIds(attempt: ReportAttempt): string[] {
+  const text = (attempt.record?.summary ?? "") + " " + (attempt.record?.comparison?.reasons ?? []).join(" ");
+  const ids = [...text.matchAll(/\bAR-\d+/gi)].map((m) => m[0].toUpperCase());
+  const own = attempt.id.toUpperCase();
+  return [...new Set(ids.filter((id) => id !== own))];
+}
+
+function renderAttemptCharts(attempt: ReportAttempt, baseline: BenchmarkResult, allAttempts: ReportAttempt[]): string {
+  if (attempt.status === "baseline") return "";
+  const metrics = metricsForResult(attempt.result);
+  if (metrics.length === 0) return "";
+  const variants = (attempt.result.android?.variants ?? attempt.result.jvm?.variants ?? []).map((v) => ({ id: v.id, name: v.name }));
+  if (variants.length === 0) return "";
+
+  const baselineAttempt: ReportAttempt = { id: "BASE", title: "Baseline", status: "baseline", statusClass: "baseline", result: baseline };
+  const refIds = referencedAttemptIds(attempt);
+  const refAttempts = refIds
+    .map((id) => allAttempts.find((a) => a.id.toUpperCase() === id))
+    .filter((a): a is ReportAttempt => !!a);
+  const chartAttempts = [baselineAttempt, ...refAttempts, attempt];
+
+  const charts = variants.flatMap((variant) =>
+    metrics.map((metric) => {
+      const entries = buildChartEntries(chartAttempts, variant.id, metric);
+      return renderDistributionChart(`${variant.name} — ${metric.name}`, entries, metric.unit);
+    })
+  ).filter(Boolean);
+
+  if (charts.length === 0) return "";
+  return `<div class="attempt-charts">${charts.join("\n")}</div>`;
+}
+
+function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult, knownChanges: Set<string>, allAttempts: ReportAttempt[]): string {
   const record = attempt.record;
   const result = attempt.result;
   const comparison = record?.comparison;
@@ -292,6 +559,8 @@ function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult, knownC
       <div class="metrics">
         ${renderMetrics(attempt, baseline)}
       </div>
+
+      ${renderAttemptCharts(attempt, baseline, allAttempts)}
 
       <div class="explain-grid">
         <article><h3>What / why</h3><p>${escapeHtml(record?.summary ?? "Baseline reference measurement.")}</p></article>
@@ -364,7 +633,7 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
   const knownChanges = await knownChangesFromReferencedRuns(pi, config, signal);
   const renderedAttempts = attempts.map((attempt) => {
     const knownBeforeAttempt = new Set(knownChanges);
-    const html = renderAttempt(attempt, baseline, knownBeforeAttempt);
+    const html = renderAttempt(attempt, baseline, knownBeforeAttempt, attempts);
     if (attempt.patch?.diff) {
       for (const key of collectChangedLineKeys(attempt.patch.diff)) knownChanges.add(key);
     }
@@ -446,6 +715,10 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
     .line-note { display:inline; margin-left:10px; color:#7f8aa8; font-size:11px; font-weight:700; }
     tr.ctx td { color:#eef7ff; }
     .empty-patch { margin:0; padding:18px; color:var(--muted); }
+    .dist-chart { margin:22px 0 0; } .dist-chart h3 { margin:0 0 8px; font-size:15px; }
+    .attempt-charts { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:12px; margin:14px 0; }
+    .dist-chart-scroll { overflow-x:auto; padding-bottom:8px; }
+    .dist-legend { display:flex; flex-wrap:wrap; gap:14px; margin:8px 0 0; color:var(--muted); font-size:12px; } .dist-legend span { display:inline-flex; align-items:center; gap:5px; } .dist-legend svg { flex-shrink:0; vertical-align:middle; }
     @media (max-width: 980px) { .layout { grid-template-columns:1fr; } aside { position:relative; height:auto; } .quick-stats, .metrics, .explain-grid { grid-template-columns:1fr; } main { width:calc(100% - 28px); padding-top:18px; } }
   </style>
 </head>
@@ -469,6 +742,7 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
           <div><span>Progress</span><strong>${records.length}/${config.batchLimit}</strong><em>${records.some((record) => record.batchComplete) ? "batch complete" : "batch in progress"}</em></div>
         </div>
       </section>
+      ${renderDistributionCharts(attempts)}
       ${referencedHtml}
       ${renderedAttempts.join("\n")}
     </main>
