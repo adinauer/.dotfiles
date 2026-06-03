@@ -893,6 +893,26 @@ export async function runAndroidBenchmark(
       },
     };
   } catch (error: any) {
+    // Build partial variant results from whatever samples were collected before the crash
+    const partialVariants: AndroidVariantResult[] = [];
+    for (const variant of VARIANTS) {
+      const variantSamples = sampleMap.get(variant.id);
+      if (!variantSamples?.length) continue;
+      const pairedBaselineSamples = pairedBaselineSampleMap.get(variant.id);
+      partialVariants.push({
+        id: variant.id,
+        name: variant.name,
+        metricName: variant.metricName,
+        medianDurationMs: median(variantSamples.map((s) => s.durationMs)),
+        medianFirstCaptureMs: median(variantSamples.map((s) => s.firstCaptureMs)),
+        medianExecutorAfterCaptureDelayMs: median(variantSamples.map((s) => s.executorAfterCaptureDelayMs)),
+        baselineMedianDurationMs: pairedBaselineSamples?.length ? median(pairedBaselineSamples.map((s) => s.durationMs)) : undefined,
+        baselineMedianFirstCaptureMs: pairedBaselineSamples?.length ? median(pairedBaselineSamples.map((s) => s.firstCaptureMs)) : undefined,
+        baselineMedianExecutorAfterCaptureDelayMs: pairedBaselineSamples?.length ? median(pairedBaselineSamples.map((s) => s.executorAfterCaptureDelayMs)) : undefined,
+        pairedBaselineSamples: pairedBaselineSamples?.length ? pairedBaselineSamples : undefined,
+        samples: variantSamples,
+      });
+    }
     const commitSha = await currentCommit(pi, root, signal).catch(() => "unknown");
     return {
       ok: false,
@@ -908,7 +928,7 @@ export async function runAndroidBenchmark(
         deviceSerial: serial,
         deviceModel: config.androidDeviceModel,
         artifactRoot,
-        variants: [],
+        variants: partialVariants,
       },
     };
   } finally {

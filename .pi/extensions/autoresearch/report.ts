@@ -243,6 +243,39 @@ function renderAndroidDiagnostics(result: BenchmarkResult): string {
   return `<details class="artifacts"><summary>Android trace artifacts <span>plain traces score startup and first-capture guards; btrace is diagnostic-only</span></summary><table><thead><tr><th>Variant</th><th>Plain Perfetto traces</th><th>btrace Perfetto trace</th></tr></thead><tbody>${rows}</tbody></table></details>`;
 }
 
+function improvementText(candidate: number, base: number, unit: string): string {
+  const diff = candidate - base;
+  const pctVal = base !== 0 ? (diff / base) * 100 : 0;
+  const absDiff = Math.abs(diff);
+  const label = unit === "ms" ? `${absDiff.toFixed(2)} ms` : `${Math.round(absDiff).toLocaleString()}B`;
+  if (Math.abs(pctVal) < 0.005) return `flat (${pctVal >= 0 ? "+" : ""}${pctVal.toFixed(2)}%)`;
+  return diff < 0
+    ? `${label} faster (\u2212${Math.abs(pctVal).toFixed(2)}%)`
+    : `${label} slower (+${pctVal.toFixed(2)}%)`;
+}
+
+function renderComparisonTable(attempt: ReportAttempt, baseline: BenchmarkResult): string {
+  if (attempt.status === "baseline") return "";
+  const result = attempt.result;
+  if (!result.android) return "";
+  const baselineVariants = new Map((baseline.android?.variants ?? []).map((v) => [v.id, v]));
+  const tables = result.android.variants.map((variant) => {
+    const bv = baselineVariants.get(variant.id);
+    if (!bv) return "";
+    const rows: string[] = [];
+    rows.push(`<tr><td>Cold-start duration (scored)</td><td>${bv.medianDurationMs.toFixed(2)} ms</td><td>${variant.medianDurationMs.toFixed(2)} ms</td><td>${improvementText(variant.medianDurationMs, bv.medianDurationMs, "ms")}</td></tr>`);
+    if (Number.isFinite(variant.medianFirstCaptureMs) && Number.isFinite(bv.medianFirstCaptureMs)) {
+      rows.push(`<tr><td>First-capture (guard)</td><td>${bv.medianFirstCaptureMs.toFixed(2)} ms</td><td>${variant.medianFirstCaptureMs.toFixed(2)} ms</td><td>${improvementText(variant.medianFirstCaptureMs, bv.medianFirstCaptureMs, "ms")}</td></tr>`);
+    }
+    if (variant.baselineMedianDurationMs != null) {
+      rows.push(`<tr class="paired"><td>Paired baseline duration</td><td colspan="2">${variant.baselineMedianDurationMs.toFixed(2)} ms</td><td>\u0394 ${(variant.medianDurationDeltaMs ?? (variant.medianDurationMs - variant.baselineMedianDurationMs)).toFixed(2)} ms vs paired</td></tr>`);
+    }
+    return `<div class="comparison-table"><h4>${escapeHtml(variant.name)}</h4><table><thead><tr><th>Metric</th><th>Baseline</th><th>${escapeHtml(attempt.id)}</th><th>Improvement</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+  }).filter(Boolean);
+  if (tables.length === 0) return "";
+  return `<div class="comparison-tables">${tables.join("")}</div>`;
+}
+
 function renderMetrics(attempt: ReportAttempt, baseline: BenchmarkResult): string {
   const result = attempt.result;
   if (result.android) {
@@ -481,6 +514,8 @@ function renderAttempt(attempt: ReportAttempt, baseline: BenchmarkResult, knownC
         ${renderMetrics(attempt, baseline)}
       </div>
 
+      ${renderComparisonTable(attempt, baseline)}
+
       ${renderAttemptCharts(attempt, baseline, allAttempts)}
 
       <div class="explain-grid">
@@ -639,6 +674,13 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
     .empty-patch { margin:0; padding:18px; color:var(--muted); }
     .dist-chart { margin:22px 0 0; } .dist-chart h3 { margin:0 0 8px; font-size:15px; }
     .attempt-charts { display:grid; grid-template-columns:repeat(2, 1fr); gap:14px; margin:14px 0; }
+    .comparison-tables { display:grid; grid-template-columns:repeat(auto-fill, minmax(480px, 1fr)); gap:14px; margin:14px 0; }
+    .comparison-table h4 { margin:0 0 8px; font-size:14px; color:#d8f6ff; }
+    .comparison-table table { width:100%; border-collapse:collapse; font-size:13px; }
+    .comparison-table th, .comparison-table td { padding:8px 12px; border:1px solid var(--line); text-align:left; }
+    .comparison-table th { background:rgba(255,255,255,.05); color:var(--muted); font-weight:700; font-size:12px; }
+    .comparison-table td:first-child { color:var(--muted); } .comparison-table td:nth-child(4) { font-weight:600; }
+    .comparison-table tr.paired td { color:var(--muted); font-size:12px; opacity:.7; }
     .dist-chart-scroll { overflow-x:auto; padding-bottom:8px; min-height:350px; }
     .dist-legend { display:flex; flex-wrap:wrap; gap:14px; margin:8px 0 0; color:var(--muted); font-size:12px; } .dist-legend span { display:inline-flex; align-items:center; gap:5px; } .dist-legend svg { flex-shrink:0; vertical-align:middle; }
     @media (max-width: 980px) { .layout { grid-template-columns:1fr; } aside { position:relative; height:auto; } .quick-stats, .metrics, .explain-grid { grid-template-columns:1fr; } main { width:calc(100% - 28px); padding-top:18px; } }
