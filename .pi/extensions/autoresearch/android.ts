@@ -555,8 +555,7 @@ async function runVariantSample(
   await fsp.rm(traceAbsolute, { force: true });
   await keepAndroidDeviceAwake(pi, serial, signal);
   await adb(pi, serial, ["logcat", "-c"], signal, 30_000);
-  await adb(pi, serial, ["shell", "pm", "clear", variant.packageName], signal, 30_000);
-  await adb(pi, serial, ["shell", "cmd", "package", "compile", "-m", "speed", "-f", variant.packageName], signal, 5 * 60 * 1000);
+  await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000);
 
   const perfetto = startPerfettoCapture(
     pi,
@@ -819,9 +818,11 @@ export async function runAndroidBenchmark(
     for (let i = 0; i < warmups; i++) {
       for (const variant of VARIANTS) {
         if (baselineApks) {
+          await adb(pi, serial, ["shell", "pm", "clear", variant.packageName], signal, 30_000).catch(() => undefined);
           await installApk(pi, serial, baselineApks[variant.id]!, variant.packageName, signal);
           await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline", "warmups"), -1 - i, perfettoConfigPath, perfettoCaptureMode, signal).catch(() => undefined);
         }
+        await adb(pi, serial, ["shell", "pm", "clear", variant.packageName], signal, 30_000).catch(() => undefined);
         await installApk(pi, serial, candidateApks[variant.id]!, variant.packageName, signal);
         await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "warmups"), -1 - i, perfettoConfigPath, perfettoCaptureMode, signal).catch(() => undefined);
       }
@@ -831,11 +832,13 @@ export async function runAndroidBenchmark(
       for (const variant of VARIANTS) {
         onUpdate?.({ content: [{ type: "text", text: `Measuring ${variant.name} sample ${i + 1}/${samples}${baselineApks ? " with paired baseline" : ""}` }] });
         if (baselineApks) {
+          await adb(pi, serial, ["shell", "pm", "clear", variant.packageName], signal, 30_000);
           await installApk(pi, serial, baselineApks[variant.id]!, variant.packageName, signal);
           const baselineSample = await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline"), i, perfettoConfigPath, perfettoCaptureMode, signal);
           pairedBaselineSampleMap.get(variant.id)!.push(toAndroidSample(baselineSample));
         }
 
+        await adb(pi, serial, ["shell", "pm", "clear", variant.packageName], signal, 30_000);
         await installApk(pi, serial, candidateApks[variant.id]!, variant.packageName, signal);
         const sample = await runVariantSample(pi, serial, variant, artifactRoot, artifactGroup, i, perfettoConfigPath, perfettoCaptureMode, signal);
         rawLines.push(sample.raw);
