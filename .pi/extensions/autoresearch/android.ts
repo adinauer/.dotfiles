@@ -555,7 +555,8 @@ async function runVariantSample(
   await fsp.rm(traceAbsolute, { force: true });
   await keepAndroidDeviceAwake(pi, serial, signal);
   await adb(pi, serial, ["logcat", "-c"], signal, 30_000);
-  await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000);
+  await adb(pi, serial, ["shell", "pm", "clear", variant.packageName], signal, 30_000);
+  await adb(pi, serial, ["shell", "cmd", "package", "compile", "-m", "speed", "-f", variant.packageName], signal, 5 * 60 * 1000);
 
   const perfetto = startPerfettoCapture(
     pi,
@@ -789,6 +790,8 @@ export async function runAndroidBenchmark(
   const serial = config.androidDeviceSerial;
   if (!serial) throw new Error("Android scenario requires config.androidDeviceSerial");
 
+  const sampleMap = new Map<string, ReturnType<typeof toAndroidSample>[]>();
+  const pairedBaselineSampleMap = new Map<string, ReturnType<typeof toAndroidSample>[]>();
   const relay = await startFakeRelay();
   try {
     await keepAndroidDeviceAwake(pi, serial, signal);
@@ -797,8 +800,6 @@ export async function runAndroidBenchmark(
     const samples = Math.max(1, config.samples);
     const variants: AndroidVariantResult[] = [];
     const rawLines: string[] = [];
-    const sampleMap = new Map<string, ReturnType<typeof toAndroidSample>[]>();
-    const pairedBaselineSampleMap = new Map<string, ReturnType<typeof toAndroidSample>[]>();
 
     const candidateApks = await buildApkSet(pi, root, harnessDir, kind, dsn, artifactRoot, signal, onUpdate);
     const baselineApks = kind === "candidate" && config.androidInterleavedBaseline !== false
