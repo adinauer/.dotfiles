@@ -3,6 +3,7 @@ import * as fsp from "node:fs/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   type AndroidBtraceDiagnostic,
+  type AndroidStartupMode,
   type AndroidVariantResult,
   type BenchmarkResult,
   type BenchmarkSample,
@@ -196,10 +197,79 @@ async function installApk(pi: ExtensionAPI, serial: string, apkPath: string, pac
   await adb(pi, serial, ["shell", "cmd", "package", "compile", "-m", "speed", "-f", packageName], signal, 5 * 60 * 1000);
 }
 
+function androidStartupMode(config: RunConfig): AndroidStartupMode {
+  return config.androidStartupMode ?? "first-run";
+}
+
+async function runAsShell(pi: ExtensionAPI, serial: string, packageName: string, script: string, signal?: AbortSignal): Promise<void> {
+  await adb(pi, serial, ["shell", "run-as", packageName, "sh", "-c", script], signal, 30_000);
+}
+
 async function clearSentryData(pi: ExtensionAPI, serial: string, packageName: string, signal?: AbortSignal): Promise<void> {
-  await adb(pi, serial, ["shell", "run-as", packageName, "sh", "-c",
-    "rm -rf /data/data/" + packageName + "/cache/sentry /data/data/" + packageName + "/files/INSTALLATION",
-  ], signal, 30_000).catch(() => undefined);
+  await runAsShell(
+    pi,
+    serial,
+    packageName,
+    `rm -rf /data/data/${packageName}/cache/sentry /data/data/${packageName}/files/INSTALLATION`,
+    signal,
+  ).catch(() => undefined);
+}
+
+function secondarySnapshotName(snapshotId: string): string {
+  return `autoresearch-secondary-snapshot-${safeArtifactName(snapshotId)}`;
+}
+
+async function clearSecondaryTransientData(pi: ExtensionAPI, serial: string, packageName: string, signal?: AbortSignal): Promise<void> {
+  await runAsShell(
+    pi,
+    serial,
+    packageName,
+    [
+      `base=/data/data/${packageName}`,
+      `mkdir -p "$base/cache/sentry" "$base/cache/sentry/outbox"`,
+      `find "$base/cache/sentry" -maxdepth 1 -type f \\( -name '*.envelope' -o -name 'current_session.json' -o -name 'previous_session.json' -o -name 'startup_crash_marker' -o -name 'last_crash' -o -name 'last_anr_report' -o -name 'last_tombstone_report' \\) -delete 2>/dev/null || true`,
+      `rm -rf "$base/cache/sentry/outbox"`,
+      `mkdir -p "$base/cache/sentry/outbox"`,
+    ].join("; "),
+    signal,
+  ).catch(() => undefined);
+}
+
+async function saveSecondarySnapshot(pi: ExtensionAPI, serial: string, packageName: string, snapshotId: string, signal?: AbortSignal): Promise<void> {
+  const snapshot = secondarySnapshotName(snapshotId);
+  await runAsShell(
+    pi,
+    serial,
+    packageName,
+    [
+      `base=/data/data/${packageName}`,
+      `snap="$base/files/${snapshot}"`,
+      `rm -rf "$snap"`,
+      `mkdir -p "$snap" "$base/cache/sentry" "$base/cache/sentry/outbox"`,
+      `cp -R "$base/cache/sentry" "$snap/sentry"`,
+      `[ ! -e "$base/files/INSTALLATION" ] || cp "$base/files/INSTALLATION" "$snap/INSTALLATION"`,
+    ].join("; "),
+    signal,
+  );
+}
+
+async function restoreSecondarySnapshot(pi: ExtensionAPI, serial: string, packageName: string, snapshotId: string, signal?: AbortSignal): Promise<void> {
+  const snapshot = secondarySnapshotName(snapshotId);
+  await runAsShell(
+    pi,
+    serial,
+    packageName,
+    [
+      `base=/data/data/${packageName}`,
+      `snap="$base/files/${snapshot}"`,
+      `[ -d "$snap/sentry" ] || exit 1`,
+      `rm -rf "$base/cache/sentry" "$base/files/INSTALLATION"`,
+      `mkdir -p "$base/cache" "$base/files"`,
+      `cp -R "$snap/sentry" "$base/cache/sentry"`,
+      `[ ! -e "$snap/INSTALLATION" ] || cp "$snap/INSTALLATION" "$base/files/INSTALLATION"`,
+    ].join("; "),
+    signal,
+  );
 }
 
 async function keepAndroidDeviceAwake(pi: ExtensionAPI, serial: string, signal?: AbortSignal): Promise<void> {
@@ -380,6 +450,43 @@ async function waitForResult(pi: ExtensionAPI, serial: string, variantId: string
   }
   const output = await adbOutput(pi, serial, ["logcat", "-d", "-s", "Autoresearch:V", "*:S"], signal, 30_000).catch(() => "");
   throw new Error(`Timed out waiting for ${variantId} AUTORESEARCH_RESULT_JSON. logcat:\n${truncateText(output, 4000)}`);
+}
+
+async function primeSecondarySnapshot(
+  pi: ExtensionAPI,
+  serial: string,
+  variant: VariantRuntime,
+  snapshotId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await clearSentryData(pi, serial, variant.packageName, signal);
+  await keepAndroidDeviceAwake(pi, serial, signal);
+  await adb(pi, serial, ["logcat", "-c"], signal, 30_000);
+  await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000);
+  await adb(pi, serial, ["shell", "am", "start", "-W", "-n", `${variant.packageName}/io.sentry.autoresearch.androidinit.MainActivity`], signal, 60_000);
+  await waitForResult(pi, serial, variant.id, signal);
+  await adb(pi, serial, ["shell", "am", "force-stop", variant.packageName], signal, 30_000).catch(() => undefined);
+  await clearSecondaryTransientData(pi, serial, variant.packageName, signal);
+  await saveSecondarySnapshot(pi, serial, variant.packageName, snapshotId, signal);
+}
+
+async function prepareVariantData(
+  pi: ExtensionAPI,
+  serial: string,
+  variant: VariantRuntime,
+  startupMode: AndroidStartupMode,
+  snapshotId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (startupMode === "secondary-clean") {
+    try {
+      await restoreSecondarySnapshot(pi, serial, variant.packageName, snapshotId, signal);
+    } catch {
+      await primeSecondarySnapshot(pi, serial, variant, snapshotId, signal);
+    }
+    return;
+  }
+  await clearSentryData(pi, serial, variant.packageName, signal);
 }
 
 function parseFirstCaptureResultFromLogcat(output: string, expectedVariant: string): { captureExceptionMs: number; executorAfterCaptureDelayMs: number; raw: string } | null {
@@ -803,6 +910,7 @@ export async function runAndroidBenchmark(
     const dsn = await configureRelayReachability(pi, serial, relay.port, signal);
     const warmups = Math.max(0, config.warmups);
     const samples = Math.max(1, config.samples);
+    const startupMode = androidStartupMode(config);
     const variants: AndroidVariantResult[] = [];
     const rawLines: string[] = [];
 
@@ -820,16 +928,31 @@ export async function runAndroidBenchmark(
     onUpdate?.({ content: [{ type: "text", text: "Checking Android Perfetto trace output support" }] });
     const perfettoCaptureMode = await selectPerfettoCaptureMode(pi, serial, artifactRoot, signal);
 
-    onUpdate?.({ content: [{ type: "text", text: `Measuring Android variants interleaved (${samples} samples, ${warmups} warmups)` }] });
+    const snapshotId = (label: string, variant: VariantRuntime) => safeArtifactName(`${artifactGroup}-${label}-${variant.id}`);
+    if (startupMode === "secondary-clean") {
+      onUpdate?.({ content: [{ type: "text", text: "Priming Android secondary-clean startup snapshots" }] });
+      for (const variant of VARIANTS) {
+        if (baselineApks) {
+          await installApk(pi, serial, baselineApks[variant.id]!, variant.packageName, signal);
+          await primeSecondarySnapshot(pi, serial, variant, snapshotId("paired-baseline", variant), signal);
+        }
+        await installApk(pi, serial, candidateApks[variant.id]!, variant.packageName, signal);
+        await primeSecondarySnapshot(pi, serial, variant, snapshotId(kind, variant), signal);
+      }
+    }
+
+    onUpdate?.({ content: [{ type: "text", text: `Measuring Android variants interleaved (${samples} samples, ${warmups} warmups, startup mode: ${startupMode})` }] });
     for (let i = 0; i < warmups; i++) {
       for (const variant of VARIANTS) {
         if (baselineApks) {
           await installApk(pi, serial, baselineApks[variant.id]!, variant.packageName, signal);
-          await clearSentryData(pi, serial, variant.packageName, signal);
+          await prepareVariantData(pi, serial, variant, startupMode, snapshotId("paired-baseline", variant), signal);
           await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline", "warmups"), -1 - i, perfettoConfigPath, perfettoCaptureMode, signal).catch(() => undefined);
         }
-        await installApk(pi, serial, candidateApks[variant.id]!, variant.packageName, signal);
-        await clearSentryData(pi, serial, variant.packageName, signal);
+        if (startupMode !== "secondary-clean") {
+          await installApk(pi, serial, candidateApks[variant.id]!, variant.packageName, signal);
+        }
+        await prepareVariantData(pi, serial, variant, startupMode, snapshotId(kind, variant), signal);
         await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "warmups"), -1 - i, perfettoConfigPath, perfettoCaptureMode, signal).catch(() => undefined);
       }
     }
@@ -839,13 +962,15 @@ export async function runAndroidBenchmark(
         onUpdate?.({ content: [{ type: "text", text: `Measuring ${variant.name} sample ${i + 1}/${samples}${baselineApks ? " with paired baseline" : ""}` }] });
         if (baselineApks) {
           await installApk(pi, serial, baselineApks[variant.id]!, variant.packageName, signal);
-          await clearSentryData(pi, serial, variant.packageName, signal);
+          await prepareVariantData(pi, serial, variant, startupMode, snapshotId("paired-baseline", variant), signal);
           const baselineSample = await runVariantSample(pi, serial, variant, artifactRoot, path.join(artifactGroup, "paired-baseline"), i, perfettoConfigPath, perfettoCaptureMode, signal);
           pairedBaselineSampleMap.get(variant.id)!.push(toAndroidSample(baselineSample));
         }
 
-        await installApk(pi, serial, candidateApks[variant.id]!, variant.packageName, signal);
-        await clearSentryData(pi, serial, variant.packageName, signal);
+        if (startupMode !== "secondary-clean") {
+          await installApk(pi, serial, candidateApks[variant.id]!, variant.packageName, signal);
+        }
+        await prepareVariantData(pi, serial, variant, startupMode, snapshotId(kind, variant), signal);
         const sample = await runVariantSample(pi, serial, variant, artifactRoot, artifactGroup, i, perfettoConfigPath, perfettoCaptureMode, signal);
         rawLines.push(sample.raw);
         sampleMap.get(variant.id)!.push(toAndroidSample(sample));

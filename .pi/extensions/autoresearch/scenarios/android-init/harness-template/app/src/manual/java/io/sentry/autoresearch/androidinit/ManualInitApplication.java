@@ -36,8 +36,6 @@ public final class ManualInitApplication extends Application {
         options.getSessionReplay().setOnErrorSampleRate(1.0);
         options.getLogs().setEnabled(true);
         options.setTombstoneEnabled(true);
-        options.setProfilesSampleRate(1.0);
-        options.setEnableAppStartProfiling(true);
       });
     } finally {
       Trace.endSection();

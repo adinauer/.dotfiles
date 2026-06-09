@@ -123,7 +123,7 @@ function setReadyWidget(ctx: any) {
 function helpText(): string {
   return [
     "Autoresearch commands:",
-    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 30 for android-init, 5 for jvm] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-first-capture-guard-tolerance 0.20] [--android-device <serial>] [--no-worker]",
+    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 30 for android-init, 5 for jvm] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-first-capture-guard-tolerance 0.20] [--android-startup-mode first-run|secondary-clean] [--android-device <serial>] [--no-worker]",
     "  /autoresearch start continue from latest on origin/main",
     "  /autoresearch resume [run-id-or-path]",
     "  /autoresearch status",
@@ -408,6 +408,33 @@ async function promptForScenario(ctx: any, inferred: string | null): Promise<Sce
   return resolveScenario(choice.split(" ")[0]!);
 }
 
+function parseAndroidStartupMode(value: string): NonNullable<RunConfig["androidStartupMode"]> {
+  const normalized = value.trim().toLowerCase().replace(/_/g, "-");
+  if (["first-run", "first", "initial", "fresh"].includes(normalized)) return "first-run";
+  if (["secondary-clean", "secondary", "follow-up", "followup", "subsequent", "second"].includes(normalized)) return "secondary-clean";
+  throw new Error(`Invalid --android-startup-mode: ${value}. Expected first-run or secondary-clean.`);
+}
+
+function inferAndroidStartupMode(text: string): NonNullable<RunConfig["androidStartupMode"]> | null {
+  if (/\b(secondary|follow[- ]?up|subsequent|second)\s+(startup|start|launch)\b/i.test(text)) return "secondary-clean";
+  if (/\b(first[- ]?run|first\s+startup|initial\s+startup|fresh\s+startup)\b/i.test(text)) return "first-run";
+  return null;
+}
+
+async function resolveAndroidStartupMode(ctx: any, options: Record<string, string | true>, text: string, shouldPrompt: boolean): Promise<NonNullable<RunConfig["androidStartupMode"]> | null> {
+  const fromOption = typeof options["android-startup-mode"] === "string" ? parseAndroidStartupMode(options["android-startup-mode"]) : null;
+  const inferred = fromOption ?? inferAndroidStartupMode(text);
+  if (inferred) return inferred;
+  if (!shouldPrompt) return "first-run";
+
+  const choice = await ctx.ui.select("Android startup mode?", [
+    "first-run — clear Sentry cache + INSTALLATION before every sample",
+    "secondary-clean — prime once, then restore a clean post-first-run Sentry state before every sample",
+  ]);
+  if (!choice) return null;
+  return choice.startsWith("secondary-clean") ? "secondary-clean" : "first-run";
+}
+
 async function promptForReferenceRuns(ctx: any, inferredInputs: string[], wantsLatest: boolean, fresh: boolean): Promise<string[] | null> {
   if (fresh) return [];
   if (inferredInputs.length > 0) return inferredInputs;
@@ -501,6 +528,7 @@ ${objective}
 - Batch size: ${config.batchSize ?? config.batchLimit}
 - Samples: ${config.samples}
 - Warmups: ${config.warmups}
+- Android startup mode: ${isAndroid ? (config.androidStartupMode ?? "first-run") : "n/a"}
 - Android paired baseline: ${isAndroid ? (config.androidInterleavedBaseline === false ? "disabled (using initial baseline)" : "enabled (baseline and candidate are rerun per variant sample)") : "n/a"}
 - Android btrace diagnostic: ${config.androidBtraceEnabled === false ? "disabled" : `enabled (${config.androidBtraceDurationSeconds ?? 8}s, sample interval ${config.androidBtraceSampleIntervalNs ?? 1000000}ns, diagnostic-only)`}
 - Android first-capture guardrail: ${isAndroid ? `${((config.androidFirstCaptureGuardTolerance ?? 0.20) * 100).toFixed(1)}%` : "n/a"}
@@ -569,6 +597,7 @@ async function statusText(cwd: string, activeConfig: RunConfig | null): Promise<
     `Scenario: ${config.scenarioId ?? "jvm-mixed"} (${config.runnerType ?? "jvm-gradle-fake-relay"})`,
     `Artifact root: ${config.artifactRoot ?? "n/a"}`,
     `Android device: ${config.androidDeviceSerial ?? "n/a"}`,
+    `Android startup mode: ${config.runnerType === "android-init-perfetto" ? (config.androidStartupMode ?? "first-run") : "n/a"}`,
     `Baseline: ${config.baselineRef} -> ${config.baselineSha}`,
     `Experiments: ${count}/${config.batchLimit}`,
     `Attempt IDs: AR-${String((config.attemptNumberOffset ?? 0) + 1).padStart(2, "0")}..AR-${String((config.attemptNumberOffset ?? 0) + config.batchLimit).padStart(2, "0")}`,
@@ -653,7 +682,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
     const nextAttemptId = attemptIdForNumber(nextAttemptNumber);
     const referenceContext = formatReferenceRunContext(config?.referenceRuns ?? []);
     const scenarioLine = config?.runnerType === "android-init-perfetto"
-      ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; variants are measured in an interleaved order against the initial baseline. Every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
+      ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; Android startup mode is ${config.androidStartupMode ?? "first-run"}; variants are measured in an interleaved order against the initial baseline. Every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
       : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured.";
     return {
       systemPrompt: `${event.systemPrompt}\n\n# Autoresearch Run Context\nYou are in an autoresearch worktree. ${scenarioLine} Read autoresearch.md, modify SDK code only, then use run_experiment and log_experiment for each candidate. Each candidate must be an independent patch against baseline ${config?.baselineSha ?? "unknown"}; do not stack changes on top of previous winners. log_experiment commits every attempt on its own branch, then switches to a fresh baseline branch for the next attempt. Current run: ${config?.runId ?? "unknown"}. Experiments: ${count}/${config?.batchLimit ?? "?"}. Next attempt ID: ${nextAttemptId}. Current best standalone candidate: ${best ? formatMetricSummary(best) : "unknown"}.\n\nReferenced previous attempts to avoid repeating:\n${referenceContext}\n\n${config?.userInstructions ? `User instructions (follow closely):\n${config.userInstructions}\n\n` : ``}Focus on new optimization ideas that are not already represented above. Stop and summarize when log_experiment reports batch completion.`,
@@ -760,6 +789,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
           `Run: ${config.runId}`,
           `Experiments: ${count}/${config.batchLimit} (resuming at ${nextAttemptId})`,
           `Scenario: ${config.scenarioId ?? "jvm-mixed"}`,
+          `Startup mode: ${config.runnerType === "android-init-perfetto" ? (config.androidStartupMode ?? "first-run") : "n/a"}`,
           `Branch: ${nextBranch}`,
           `Baseline: ${config.baselineRef} -> ${config.baselineSha.slice(0, 12)}`,
           `Best: ${best ? formatMetricSummary(best) : "baseline"}`,
@@ -803,6 +833,15 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const androidFirstCaptureGuardTolerance = scenario.runnerType === "android-init-perfetto"
         ? Math.max(0, optionNumber(parsed.options, "android-first-capture-guard-tolerance", scenario.firstCaptureGuardTolerance ?? 0.20))
         : undefined;
+      let androidStartupMode: RunConfig["androidStartupMode"];
+      if (scenario.runnerType === "android-init-perfetto") {
+        const resolvedStartupMode = await resolveAndroidStartupMode(ctx, parsed.options, freeformText(parsed), startInputs.shouldConfirm);
+        if (!resolvedStartupMode) {
+          ctx.ui.notify("Autoresearch start cancelled.", "warning");
+          return;
+        }
+        androidStartupMode = resolvedStartupMode;
+      }
       const referenceRuns = await loadReferenceRuns(startInputs.referenceRunInputs);
       const attemptOffset = attemptNumberOffset(referenceRuns);
       const worktreePath = path.join(expandHome("~/repos/sentry-java-autoresearch"), runId);
@@ -823,6 +862,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
           `Worktree: ${worktreePath}`,
           artifactRoot ? `Artifact root: ${artifactRoot}` : null,
           androidDevice ? `Android device: ${androidDevice.serial}${androidDevice.model ? ` (${androidDevice.model})` : ""}` : null,
+          androidStartupMode ? `Android startup mode: ${androidStartupMode}` : null,
         ].filter(Boolean).join("\n"));
         if (!ok) {
           ctx.ui.notify("Autoresearch start cancelled.", "warning");
@@ -864,6 +904,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         androidBtraceDurationSeconds: scenario.runnerType === "android-init-perfetto" ? 8 : undefined,
         androidBtraceSampleIntervalNs: scenario.runnerType === "android-init-perfetto" ? 1_000_000 : undefined,
         androidInterleavedBaseline: scenario.runnerType === "android-init-perfetto" ? false : undefined,
+        androidStartupMode,
         userInstructions: startInputs.userInstructions,
       };
 
@@ -898,6 +939,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         `Run: ${runId}`,
         `Attempts: ${firstAttemptId}..${attemptIdForNumber(attemptOffset + batchLimit)}`,
         `Scenario: ${scenario.id}`,
+        `Startup mode: ${androidStartupMode ?? "n/a"}`,
         `Branch: ${firstAttemptBranchName}`,
         `Baseline: ${baselineRef} -> ${baselineSha.slice(0, 12)}`,
         `Best: ${formatMetricSummary(baseline)}`,
@@ -909,6 +951,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         `Worktree: ${worktreePath}`,
         `Current branch: ${firstAttemptBranchName}`,
         `Scenario: ${scenario.id} — ${scenario.name}`,
+        androidStartupMode ? `Android startup mode: ${androidStartupMode}` : null,
         artifactRoot ? `Artifact root: ${artifactRoot}` : null,
         `Baseline: ${formatMetricSummary(baseline)}`,
         `Report: ${reportPath}`,

@@ -24,6 +24,8 @@ export interface ReferenceRunSummary {
   attempts: ReferenceRunAttempt[];
 }
 
+export type AndroidStartupMode = "first-run" | "secondary-clean";
+
 export interface RunConfig {
   runId: string;
   repo: string;
@@ -51,6 +53,7 @@ export interface RunConfig {
   androidBtraceDurationSeconds?: number;
   androidBtraceSampleIntervalNs?: number;
   androidInterleavedBaseline?: boolean;
+  androidStartupMode?: AndroidStartupMode;
   userInstructions?: string;
 }
 
