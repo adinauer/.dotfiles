@@ -702,7 +702,7 @@ export async function generateHtmlReport(pi: ExtensionAPI, root: string, signal?
         <h2>Per-change results with measured outcome and patch context</h2>
         <p class="lead">This report is generated automatically from <code>autoresearch.jsonl</code>. All percentages in this report are relative to the original baseline, so attempts are directly comparable. Patch blocks use expanded unified diffs with per-line old/new line numbers. The focused patch tab highlights changed lines that are new compared with referenced and earlier attempts. Candidate attempt numbers continue after referenced prior runs.</p>
         <div class="quick-stats">
-          <div><span>Scenario</span><strong>${escapeHtml(config.scenarioId ?? "jvm-mixed")}</strong><em>${escapeHtml(config.runnerType === "android-init-perfetto" ? `${config.runnerType}, startup=${config.androidStartupMode ?? "first-run"}` : config.runnerType ?? "jvm-gradle-fake-relay")}</em></div>
+          <div><span>Scenario</span><strong>${escapeHtml(config.scenarioId ?? "jvm-mixed")}</strong><em>${escapeHtml(baseline.android ? `${config.runnerType ?? "android"}, startup=${config.androidStartupMode ?? "first-run"}` : config.runnerType ?? "jvm-gradle-fake-relay")}</em></div>
           <div><span>Baseline</span><strong>${escapeHtml(formatMetricSummary(baseline))}</strong><em>${config.artifactRoot ? `Artifacts: ${escapeHtml(config.artifactRoot)}` : ""}</em></div>
           <div><span>Current best</span><strong>${escapeHtml(bestSummary)}</strong></div>
           <div><span>Progress</span><strong>${records.length}/${config.batchLimit}</strong><em>${records.some((record) => record.batchComplete) ? "batch complete" : "batch in progress"}</em></div>

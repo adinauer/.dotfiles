@@ -4,6 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { installBenchmarkHarness, runBenchmark } from "./benchmark";
 import { installAndroidHarness, runAndroidBenchmark, selectAndroidDevice } from "./android";
+import { installPocketCastsHarness, runPocketCastsBenchmark } from "./android-pocket-casts";
 import { generateHtmlReport } from "./report";
 import { artifactRootForRun, discoverScenarios, inferScenarioId, resolveScenario, type ScenarioDefinition } from "./scenario";
 import {
@@ -106,6 +107,10 @@ function optionNumber(options: Record<string, string | true>, key: string, fallb
   return parsed;
 }
 
+function isAndroidRunner(runnerType?: string): boolean {
+  return runnerType === "android-init-perfetto" || runnerType === "android-pocket-casts-perfetto";
+}
+
 function readyWidgetLines(): string[] {
   return [
     "━━ Autoresearch Ready ━━",
@@ -123,7 +128,7 @@ function setReadyWidget(ctx: any) {
 function helpText(): string {
   return [
     "Autoresearch commands:",
-    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 30 for android-init, 5 for jvm] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-first-capture-guard-tolerance 0.20] [--android-startup-mode first-run|secondary-clean] [--android-device <serial>] [--no-worker]",
+    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init|android-pocket-casts-startup] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 30 for Android, 5 for JVM] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-first-capture-guard-tolerance 0.20] [--android-startup-mode first-run|secondary-clean] [--android-device <serial>] [--no-worker]",
     "  /autoresearch start continue from latest on origin/main",
     "  /autoresearch resume [run-id-or-path]",
     "  /autoresearch status",
@@ -501,10 +506,12 @@ async function resolveStartInputs(pi: ExtensionAPI, parsed: ParsedArgs, ctx: any
 
 async function writeRunReadme(config: RunConfig, baseline: BenchmarkResult): Promise<void> {
   const paths = runPaths(config.worktreePath);
-  const isAndroid = config.runnerType === "android-init-perfetto";
-  const objective = isAndroid
-    ? "Reduce Android app startup overhead from adding Sentry. Manual cold startup and auto-provider cold startup are co-primary and both are scored from Perfetto `android_startups` metrics. Every sample also runs a post-start first captured event guard; first-capture duration and Sentry executor delay must not regress. Harness app-startup slices and direct `SentryAndroid.init` timing are diagnostic only. A separate btrace diagnostic trace is captured after scored samples for method-level analysis only. Do not add production SDK trace hooks for measurement."
-    : "Reduce JVM/core Sentry Java SDK allocation and GC overhead for the mixed workload in this worktree. The scenario measures both performance-disabled and performance-enabled variants. CPU and wall time are guardrails, not the primary score. Do not optimize Android or Spring Boot for this v1 run.";
+  const isAndroid = isAndroidRunner(config.runnerType);
+  const objective = config.runnerType === "android-pocket-casts-perfetto"
+    ? "Reduce Sentry Android SDK overhead in a real open-source app startup path. The scenario builds a generated Pocket Casts benchmark copy, adds direct `SentryAndroid.init`, disables unrelated startup network/background systems consistently for every sample, clears app data before every startup sample, and scores cold startup from Perfetto `android_startups` metrics."
+    : isAndroid
+      ? "Reduce Android app startup overhead from adding Sentry. Manual cold startup and auto-provider cold startup are co-primary and both are scored from Perfetto `android_startups` metrics. Every sample also runs a post-start first captured event guard; first-capture duration and Sentry executor delay must not regress. Harness app-startup slices and direct `SentryAndroid.init` timing are diagnostic only. A separate btrace diagnostic trace is captured after scored samples for method-level analysis only. Do not add production SDK trace hooks for measurement."
+      : "Reduce JVM/core Sentry Java SDK allocation and GC overhead for the mixed workload in this worktree. The scenario measures both performance-disabled and performance-enabled variants. CPU and wall time are guardrails, not the primary score. Do not optimize Android or Spring Boot for this v1 run.";
   const workflowStep = isAndroid
     ? "The tool commits each attempt on its own branch, then switches to a fresh branch at the baseline for the next attempt. Keep decisions follow a Pareto policy across both Android variants."
     : "The tool commits each attempt on its own branch, then switches to a fresh branch at the baseline for the next attempt.";
@@ -597,7 +604,7 @@ async function statusText(cwd: string, activeConfig: RunConfig | null): Promise<
     `Scenario: ${config.scenarioId ?? "jvm-mixed"} (${config.runnerType ?? "jvm-gradle-fake-relay"})`,
     `Artifact root: ${config.artifactRoot ?? "n/a"}`,
     `Android device: ${config.androidDeviceSerial ?? "n/a"}`,
-    `Android startup mode: ${config.runnerType === "android-init-perfetto" ? (config.androidStartupMode ?? "first-run") : "n/a"}`,
+    `Android startup mode: ${isAndroidRunner(config.runnerType) ? (config.androidStartupMode ?? "first-run") : "n/a"}`,
     `Baseline: ${config.baselineRef} -> ${config.baselineSha}`,
     `Experiments: ${count}/${config.batchLimit}`,
     `Attempt IDs: AR-${String((config.attemptNumberOffset ?? 0) + 1).padStart(2, "0")}..AR-${String((config.attemptNumberOffset ?? 0) + config.batchLimit).padStart(2, "0")}`,
@@ -620,6 +627,10 @@ async function installScenarioHarness(root: string, config: RunConfig, scenario:
     await installAndroidHarness(root, config, scenario);
     return;
   }
+  if (scenario.runnerType === "android-pocket-casts-perfetto") {
+    await installPocketCastsHarness(root, config, scenario);
+    return;
+  }
   await installBenchmarkHarness(root);
 }
 
@@ -635,6 +646,9 @@ async function runScenarioBenchmark(
 ): Promise<BenchmarkResult> {
   if (scenario.runnerType === "android-init-perfetto") {
     return runAndroidBenchmark(pi, root, config, scenario, kind, signal, onUpdate, artifactGroup);
+  }
+  if (scenario.runnerType === "android-pocket-casts-perfetto") {
+    return runPocketCastsBenchmark(pi, root, config, scenario, kind, signal, onUpdate, artifactGroup);
   }
   return runBenchmark(pi, root, config, kind, signal, onUpdate);
 }
@@ -681,9 +695,11 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
     const nextAttemptNumber = (config?.attemptNumberOffset ?? 0) + count + 1;
     const nextAttemptId = attemptIdForNumber(nextAttemptNumber);
     const referenceContext = formatReferenceRunContext(config?.referenceRuns ?? []);
-    const scenarioLine = config?.runnerType === "android-init-perfetto"
-      ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; Android startup mode is ${config.androidStartupMode ?? "first-run"}; variants are measured in an interleaved order against the initial baseline. Every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
-      : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured.";
+    const scenarioLine = config?.runnerType === "android-pocket-casts-perfetto"
+      ? `Scenario: android-pocket-casts-startup. Optimize Sentry Android SDK overhead in the generated Pocket Casts benchmark app. Startup is scored from Perfetto android_startups metrics. Every sample clears app data first, and the generated app copy consistently disables unrelated startup network/background systems so attempts compare SDK changes rather than app-state drift. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}.`
+      : config?.runnerType === "android-init-perfetto"
+        ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; Android startup mode is ${config.androidStartupMode ?? "first-run"}; variants are measured in an interleaved order against the initial baseline. Every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
+        : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured.";
     return {
       systemPrompt: `${event.systemPrompt}\n\n# Autoresearch Run Context\nYou are in an autoresearch worktree. ${scenarioLine} Read autoresearch.md, modify SDK code only, then use run_experiment and log_experiment for each candidate. Each candidate must be an independent patch against baseline ${config?.baselineSha ?? "unknown"}; do not stack changes on top of previous winners. log_experiment commits every attempt on its own branch, then switches to a fresh baseline branch for the next attempt. Current run: ${config?.runId ?? "unknown"}. Experiments: ${count}/${config?.batchLimit ?? "?"}. Next attempt ID: ${nextAttemptId}. Current best standalone candidate: ${best ? formatMetricSummary(best) : "unknown"}.\n\nReferenced previous attempts to avoid repeating:\n${referenceContext}\n\n${config?.userInstructions ? `User instructions (follow closely):\n${config.userInstructions}\n\n` : ``}Focus on new optimization ideas that are not already represented above. Stop and summarize when log_experiment reports batch completion.`,
     };
@@ -789,7 +805,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
           `Run: ${config.runId}`,
           `Experiments: ${count}/${config.batchLimit} (resuming at ${nextAttemptId})`,
           `Scenario: ${config.scenarioId ?? "jvm-mixed"}`,
-          `Startup mode: ${config.runnerType === "android-init-perfetto" ? (config.androidStartupMode ?? "first-run") : "n/a"}`,
+          `Startup mode: ${isAndroidRunner(config.runnerType) ? (config.androidStartupMode ?? "first-run") : "n/a"}`,
           `Branch: ${nextBranch}`,
           `Baseline: ${config.baselineRef} -> ${config.baselineSha.slice(0, 12)}`,
           `Best: ${best ? formatMetricSummary(best) : "baseline"}`,
@@ -826,14 +842,15 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const runId = optionString(parsed.options, "run-id", defaultRunId());
       const batchLimitFallback = inferBatchLimit(freeformText(parsed)) ?? 10;
       const batchLimit = Math.max(1, Math.floor(optionNumber(parsed.options, "batch-limit", batchLimitFallback)));
-      const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", scenario.runnerType === "android-init-perfetto" ? 30 : 5)));
+      const androidRunner = isAndroidRunner(scenario.runnerType);
+      const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", androidRunner ? 30 : 5)));
       const warmups = Math.max(0, Math.floor(optionNumber(parsed.options, "warmups", 1)));
-      const thresholdDefault = scenario.regressionTolerance ?? (scenario.runnerType === "android-init-perfetto" ? 0.05 : 1.00);
+      const thresholdDefault = scenario.regressionTolerance ?? (androidRunner ? 0.05 : 1.00);
       const cpuWallRegressionThreshold = Math.max(0, optionNumber(parsed.options, "cpu-wall-regression-threshold", thresholdDefault));
       const androidFirstCaptureGuardTolerance = scenario.runnerType === "android-init-perfetto"
         ? Math.max(0, optionNumber(parsed.options, "android-first-capture-guard-tolerance", scenario.firstCaptureGuardTolerance ?? 0.20))
         : undefined;
-      let androidStartupMode: RunConfig["androidStartupMode"];
+      let androidStartupMode: RunConfig["androidStartupMode"] = androidRunner ? "first-run" : undefined;
       if (scenario.runnerType === "android-init-perfetto") {
         const resolvedStartupMode = await resolveAndroidStartupMode(ctx, parsed.options, freeformText(parsed), startInputs.shouldConfirm);
         if (!resolvedStartupMode) {
@@ -846,9 +863,9 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const attemptOffset = attemptNumberOffset(referenceRuns);
       const worktreePath = path.join(expandHome("~/repos/sentry-java-autoresearch"), runId);
       const branchName = `autoresearch/${runId.replace(/[^A-Za-z0-9._/-]+/g, "-")}`;
-      const artifactRoot = scenario.runnerType === "android-init-perfetto" ? artifactRootForRun(runId) : undefined;
+      const artifactRoot = androidRunner ? artifactRootForRun(runId) : undefined;
       const pinnedAndroidSerial = typeof parsed.options["android-device"] === "string" ? parsed.options["android-device"] : undefined;
-      const androidDevice = scenario.runnerType === "android-init-perfetto"
+      const androidDevice = androidRunner
         ? await selectAndroidDevice(pi, ctx, pinnedAndroidSerial)
         : null;
 
@@ -898,9 +915,9 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         artifactRoot,
         androidDeviceSerial: androidDevice?.serial,
         androidDeviceModel: androidDevice?.model,
-        androidRegressionTolerance: scenario.runnerType === "android-init-perfetto" ? cpuWallRegressionThreshold : undefined,
+        androidRegressionTolerance: androidRunner ? cpuWallRegressionThreshold : undefined,
         androidFirstCaptureGuardTolerance,
-        androidBtraceEnabled: scenario.runnerType === "android-init-perfetto" ? true : undefined,
+        androidBtraceEnabled: scenario.runnerType === "android-init-perfetto",
         androidBtraceDurationSeconds: scenario.runnerType === "android-init-perfetto" ? 8 : undefined,
         androidBtraceSampleIntervalNs: scenario.runnerType === "android-init-perfetto" ? 1_000_000 : undefined,
         androidInterleavedBaseline: scenario.runnerType === "android-init-perfetto" ? false : undefined,

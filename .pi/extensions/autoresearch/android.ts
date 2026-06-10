@@ -895,7 +895,7 @@ export async function runAndroidBenchmark(
   kind: "baseline" | "candidate",
   signal?: AbortSignal,
   onUpdate?: (update: any) => void,
-  artifactGroup = kind,
+  artifactGroup: string = kind,
 ): Promise<BenchmarkResult> {
   const artifactRoot = config.artifactRoot ?? path.join(expandHome("~/repos/sentry-java-autoresearch-artifacts"), config.runId);
   const harnessDir = path.join(artifactRoot, "android-init-harness");

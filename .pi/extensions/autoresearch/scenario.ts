@@ -9,7 +9,7 @@ export interface ScenarioDefinition {
   id: string;
   name: string;
   description: string;
-  runnerType: "jvm-gradle-fake-relay" | "android-init-perfetto";
+  runnerType: "jvm-gradle-fake-relay" | "android-init-perfetto" | "android-pocket-casts-perfetto";
   path: string;
   regressionTolerance?: number;
   firstCaptureGuardTolerance?: number;
@@ -55,6 +55,7 @@ export async function resolveScenario(id: string): Promise<ScenarioDefinition> {
 }
 
 export function inferScenarioId(text: string): string | null {
+  if (/\b(pocket[- ]?casts|pocketcasts|open source app|oss app)\b/i.test(text)) return "android-pocket-casts-startup";
   if (/\b(android-init|sentryandroid|sentryandroid\.init|android startup|perfetto)\b/i.test(text)) return "android-init";
   if (/\b(jvm-mixed|jvm|core sdk|fake relay|allocation|gc)\b/i.test(text)) return "jvm-mixed";
   return null;
