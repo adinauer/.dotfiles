@@ -36,7 +36,7 @@ const TRACE_PROCESSOR_URL = "https://get.perfetto.dev/trace_processor";
 const POCKET_CASTS: PocketCastsRuntime = {
   id: "pocket-casts-debugprod-cold-start",
   name: "Pocket Casts debugProd cold start",
-  metricName: "Perfetto startup duration",
+  metricName: "Perfetto android_startups duration",
   packageName: "au.com.shiftyjelly.pocketcasts.debug",
   activityName: "au.com.shiftyjelly.pocketcasts.ui.MainActivity",
   assembleTask: ":app:assembleDebugProd",
@@ -157,7 +157,16 @@ async function patchPocketCastsBenchmarkCopy(root: string): Promise<void> {
   await replaceRequired(
     appFile,
     `        LogBuffer.i("Application", "App started. \${settings.getVersion()} (\${settings.getVersionCode()})")\n\n        runBlocking {`,
-    `        LogBuffer.i("Application", "App started. \${settings.getVersion()} (\${settings.getVersionCode()})")\n\n        if (BuildConfig.AUTORESEARCH_BENCHMARK) {\n            SingletonImageLoader.setSafe { coilImageLoader }\n            Timber.i("Launched \${BuildConfig.APPLICATION_ID}")\n            return\n        }\n\n        runBlocking {`,
+    `        LogBuffer.i("Application", "App started. \${settings.getVersion()} (\${settings.getVersionCode()})")\n\n        if (BuildConfig.AUTORESEARCH_BENCHMARK) {\n            settings.setHasDoneInitialOnboarding()\n            SingletonImageLoader.setSafe { coilImageLoader }\n            Timber.i("Launched \${BuildConfig.APPLICATION_ID}")\n            return\n        }\n\n        runBlocking {`,
+  );
+
+  const mainActivityFile = path.join(root, "app", "src", "main", "java", "au", "com", "shiftyjelly", "pocketcasts", "ui", "MainActivity.kt");
+  await replaceRequired(mainActivityFile, `import android.view.View\n`, `import android.view.View\nimport android.view.ViewTreeObserver\n`);
+  await replaceRequired(mainActivityFile, `import au.com.shiftyjelly.pocketcasts.R\n`, `import au.com.shiftyjelly.pocketcasts.BuildConfig\nimport au.com.shiftyjelly.pocketcasts.R\n`);
+  await replaceRequired(
+    mainActivityFile,
+    `        setContentView(binding.root)\n\n        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, windowInsets ->`,
+    `        setContentView(binding.root)\n\n        if (BuildConfig.AUTORESEARCH_BENCHMARK) {\n            binding.root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {\n                override fun onPreDraw(): Boolean {\n                    val observer = binding.root.viewTreeObserver\n                    if (observer.isAlive) {\n                        observer.removeOnPreDrawListener(this)\n                    }\n                    reportFullyDrawn()\n                    return true\n                }\n            })\n        }\n\n        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, windowInsets ->`,
   );
 
   const firebaseProvider = path.join(root, "modules", "services", "utils", "src", "main", "java", "au", "com", "shiftyjelly", "pocketcasts", "utils", "featureflag", "providers", "FirebaseRemoteFeatureProvider.kt");
@@ -355,33 +364,19 @@ async function ensureTraceProcessor(pi: ExtensionAPI, signal?: AbortSignal): Pro
 async function queryStartupDuration(pi: ExtensionAPI, tracePath: string, variant: PocketCastsRuntime, signal?: AbortSignal): Promise<{ durationMs: number; rawOutput: string }> {
   const traceProcessor = await ensureTraceProcessor(pi, signal);
   const escapedPackage = variant.packageName.replace(/'/g, "''");
-  const escapedLaunchSlice = `launching: ${variant.packageName}`.replace(/'/g, "''");
-  const escapedActivitySlice = `${variant.packageName}/${variant.activityName}`.replace(/'/g, "''");
   const query = `
 include perfetto module android.startup.startups;
-with metric_candidates as (
-  select dur / 1000000.0 as duration_ms, 0 as priority, 'android_startups' as source
-  from android_startups
-  where package = '${escapedPackage}' and dur > 0
-  union all
-  select dur / 1000000.0 as duration_ms, 1 as priority, 'launching slice' as source
-  from slice
-  where name = '${escapedLaunchSlice}' and dur > 0
-  union all
-  select dur / 1000000.0 as duration_ms, 2 as priority, 'activity slice' as source
-  from slice
-  where name = '${escapedActivitySlice}' and dur > 0
-)
-select 'AUTORESEARCH_PERFETTO_METRIC=' || printf('%.6f', duration_ms) || ' source=' || source
-from metric_candidates
-order by priority asc, duration_ms desc
+select 'AUTORESEARCH_PERFETTO_METRIC=' || printf('%.6f', dur / 1000000.0) || ' source=android_startups'
+from android_startups
+where package = '${escapedPackage}' and dur > 0
+order by ts desc
 limit 1;
 `.trim();
   const result = await pi.exec(traceProcessor, ["query", tracePath, query], { signal, timeout: 2 * 60 * 1000 });
   const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
   if (result.code !== 0) throw new Error(`trace_processor failed for ${variant.packageName}\n${truncateText(output, 4000)}`);
   const match = output.match(/AUTORESEARCH_PERFETTO_METRIC=([0-9]+(?:\.[0-9]+)?)/);
-  if (!match) throw new Error(`Perfetto trace did not contain android_startups, launch, or activity duration for ${variant.packageName}\n${truncateText(output, 4000)}`);
+  if (!match) throw new Error(`Perfetto trace did not contain an android_startups duration for ${variant.packageName}\n${truncateText(output, 4000)}`);
   return { durationMs: Number(match[1]), rawOutput: output };
 }
 

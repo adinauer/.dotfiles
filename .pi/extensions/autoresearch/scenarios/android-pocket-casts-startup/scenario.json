@@ -1,14 +1,14 @@
 {
   "id": "android-pocket-casts-startup",
   "name": "Pocket Casts Android startup with Sentry",
-  "description": "Real open-source Android app startup scenario. Autoresearch builds a generated Pocket Casts benchmark copy from ~/repos/pocket-casts-android, adds direct SentryAndroid.init using candidate Sentry artifacts from the sentry-java worktree, disables unrelated startup network/background systems consistently, clears app data before every sample, and scores the debugProd cold start from Perfetto startup metrics on a connected device or emulator.",
+  "description": "Real open-source Android app startup scenario. Autoresearch builds a generated Pocket Casts benchmark copy from ~/repos/pocket-casts-android, adds direct SentryAndroid.init using candidate Sentry artifacts from the sentry-java worktree, disables unrelated startup network/background systems consistently, clears app data before every sample, skips onboarding in benchmark mode, calls reportFullyDrawn at first pre-draw, and scores the debugProd cold start from Perfetto android_startups metrics on a connected device or emulator.",
   "runnerType": "android-pocket-casts-perfetto",
   "regressionTolerance": 0.05,
   "variants": [
     {
       "id": "pocket-casts-debugprod-cold-start",
       "name": "Pocket Casts debugProd cold start",
-      "metricName": "Perfetto startup duration",
+      "metricName": "Perfetto android_startups duration",
       "resetPolicy": "pm-clear"
     }
   ]
