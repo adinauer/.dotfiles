@@ -41,4 +41,4 @@ data_sources: {
     name: "android.packages_list"
   }
 }
-duration_ms: 8000
+duration_ms: 20000

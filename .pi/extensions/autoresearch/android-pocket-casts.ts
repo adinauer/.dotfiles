@@ -272,7 +272,7 @@ function startPerfettoCapture(
   const command = mode.kind === "stdout"
     ? `adb -s ${shellQuote(serial)} shell perfetto --txt -c - -o - < ${shellQuote(perfettoConfigPath)} > ${shellQuote(traceAbsolute)}`
     : `adb -s ${shellQuote(serial)} shell perfetto --txt -c - -o ${shellQuote(deviceTrace!)} < ${shellQuote(perfettoConfigPath)}`;
-  const perfetto = pi.exec("bash", ["-lc", command], { signal, timeout: 15_000 });
+  const perfetto = pi.exec("bash", ["-lc", command], { signal, timeout: 60_000 });
 
   return (async () => {
     const result = await perfetto;

@@ -137,21 +137,39 @@ function helpText(): string {
 }
 
 async function launchWorkerPane(pi: ExtensionAPI, worktreePath: string, userInstructions?: string): Promise<{ launched: boolean; paneId?: string; command: string; reason?: string }> {
+  const directed = isDirectedRunInstructions(userInstructions);
   const promptLines = [
     "Start the autoresearch batch now.",
+  ];
+
+  if (userInstructions) {
+    promptLines.push(
+      "",
+      directed
+        ? "The user provided directed instructions for this run. They override generic exploration guidance. Execute only these requested attempts, in order; do not invent extra mutations, wildcards, or exploratory attempts:"
+        : "The user provided these instructions — follow them closely:",
+      userInstructions,
+    );
+  }
+
+  promptLines.push(
+    "",
     "Read autoresearch.md first, especially Referenced Previous Attempts and User Instructions, then run the experiment loop:",
     "Each attempt starts from the baseline commit; do not stack changes on top of previous winners.",
-    "1. make one targeted SDK optimization change from the baseline state",
+    directed
+      ? "1. implement the next user-requested attempt exactly from the baseline state"
+      : "1. make one targeted SDK optimization change from the baseline state",
     "2. call run_experiment",
     "3. call log_experiment with keep, discard, or crash; it commits the attempt and switches to the next fresh attempt branch",
-    "4. repeat until log_experiment says to stop; if it extends the batch, keep going",
-    "Focus on new optimization ideas that have not already been tried in referenced previous runs.",
+    directed
+      ? "4. repeat only for the remaining user-requested attempts; stop when they are complete or log_experiment says the batch is complete"
+      : "4. repeat until log_experiment says to stop; if it extends the batch, keep going",
+    directed
+      ? "Do not add new optimization ideas beyond the requested list. Do not run random mutation benchmarks."
+      : "Focus on new optimization ideas that have not already been tried in referenced previous runs.",
     "The extension maintains autoresearch-report.html automatically; do not hand-write the HTML report.",
     "When the batch is complete, update autoresearch.md, write autoresearch.ideas.md, summarize findings, and stop.",
-  ];
-  if (userInstructions) {
-    promptLines.push("", "The user provided these specific instructions — follow them closely:", userInstructions);
-  }
+  );
   const prompt = promptLines.join("\n");
 
   const command = [
@@ -363,11 +381,65 @@ function inferReferenceRunInputs(text: string): { inputs: string[]; latest: bool
   return { inputs: [...runIds, ...paths], latest, fresh };
 }
 
+const COUNT_WORDS: Record<string, number> = {
+  a: 1,
+  an: 1,
+  one: 1,
+  single: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  thirteen: 13,
+  fourteen: 14,
+  fifteen: 15,
+  sixteen: 16,
+  seventeen: 17,
+  eighteen: 18,
+  nineteen: 19,
+  twenty: 20,
+};
+
+function parseCount(value?: string): number | null {
+  if (!value) return null;
+  const normalized = value.toLowerCase();
+  const parsed = /^\d{1,3}$/.test(normalized) ? Number(normalized) : COUNT_WORDS[normalized];
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
 function inferBatchLimit(text: string): number | null {
-  const match = text.match(/\b(\d{1,3})\s*(?:things|attempts|experiments|runs|tries|batches?)\b/i);
-  if (!match) return null;
-  const value = Number(match[1]);
-  return Number.isFinite(value) && value > 0 ? value : null;
+  const countPattern = "(\\d{1,3}|a|an|one|single|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)";
+  const patterns = [
+    new RegExp(`\\bbatch\\s*(?:size|limit)?\\s*(?:of|:)?\\s*${countPattern}\\b`, "i"),
+    new RegExp(`\\b${countPattern}\\s*(?:specific\\s+)?(?:things?|attempts?|experiments?|runs?|tr(?:y|ies)|batches?)\\b`, "i"),
+    new RegExp(`\\b(?:only|just|these|those|following)\\s+${countPattern}\\s*(?:things?|attempts?|experiments?|runs?|tr(?:y|ies))\\b`, "i"),
+  ];
+
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    const value = parseCount(match?.[1]);
+    if (value) return value;
+  }
+
+  const arAttempts = new Set([...text.matchAll(/\bAR-\d+\b/gi)].map((match) => match[0]!.toUpperCase()));
+  if (arAttempts.size > 0 && isDirectedRunInstructions(text)) return arAttempts.size;
+
+  const numberedItems = [...text.matchAll(/(?:^|\s)(\d{1,2})[.)]\s+\S/g)].map((match) => Number(match[1]));
+  if (numberedItems.length > 1 && isDirectedRunInstructions(text)) return Math.max(...numberedItems);
+
+  return null;
+}
+
+function isDirectedRunInstructions(text?: string): boolean {
+  if (!text) return false;
+  return /\b(?:only|just|specific|exact|exactly|single|these|those|following|rerun|re-run|redo|repeat|reproduce)\b/i.test(text);
 }
 
 async function currentBranch(pi: ExtensionAPI, repo: string, signal?: AbortSignal): Promise<string | null> {
@@ -421,8 +493,8 @@ function parseAndroidStartupMode(value: string): NonNullable<RunConfig["androidS
 }
 
 function inferAndroidStartupMode(text: string): NonNullable<RunConfig["androidStartupMode"]> | null {
-  if (/\b(secondary|follow[- ]?up|subsequent|second)\s+(startup|start|launch)\b/i.test(text)) return "secondary-clean";
-  if (/\b(first[- ]?run|first\s+startup|initial\s+startup|fresh\s+startup)\b/i.test(text)) return "first-run";
+  if (/\b(secondary-clean|secondary|follow[- ]?up|subsequent|second)(?:\s+(startup|start|launch))?\b/i.test(text)) return "secondary-clean";
+  if (/\b(first-run|first\s+startup|initial\s+startup|fresh\s+startup)\b/i.test(text)) return "first-run";
   return null;
 }
 
@@ -474,14 +546,16 @@ async function resolveStartInputs(pi: ExtensionAPI, parsed: ParsedArgs, ctx: any
   const baselineFromOption = typeof parsed.options.baseline === "string" ? parsed.options.baseline : null;
   const referenceFromOptions = parseReferenceRunInputs(parsed.options);
   const inferredReferences = inferReferenceRunInputs(text);
+  const freshReferences = parsed.options["fresh"] === true || parsed.options["no-reference-run"] === true || parsed.options["no-reference-runs"] === true || inferredReferences.fresh;
+  const latestReferences = !freshReferences && (parsed.options["latest-reference-run"] === true || parsed.options["latest-reference-runs"] === true || inferredReferences.latest);
   const scenarioFromOption = typeof parsed.options.scenario === "string" ? parsed.options.scenario : null;
   const inferredScenario = scenarioFromOption ?? inferScenarioId(text);
 
   let repoInput = repoFromOption ?? inferRepoInput(text, ctx.cwd);
   let baselineRef = baselineFromOption ?? inferBaselineRef(text);
-  let referenceRunInputs = referenceFromOptions.length ? referenceFromOptions : inferredReferences.inputs;
+  let referenceRunInputs = freshReferences ? [] : referenceFromOptions.length ? referenceFromOptions : inferredReferences.inputs;
 
-  const interactiveResolve = hasFreeform || !repoFromOption || !baselineFromOption || !scenarioFromOption || (!referenceFromOptions.length && !inferredReferences.inputs.length && !inferredReferences.fresh);
+  const interactiveResolve = hasFreeform || !repoFromOption || !baselineFromOption || !scenarioFromOption || (!referenceFromOptions.length && !inferredReferences.inputs.length && !freshReferences && !latestReferences);
   if (!repoInput && interactiveResolve) repoInput = await promptForRepo(pi, ctx, inferRepoInput(text, ctx.cwd));
   if (!repoInput) repoInput = "~/repos/sentry-java";
 
@@ -492,16 +566,78 @@ async function resolveStartInputs(pi: ExtensionAPI, parsed: ParsedArgs, ctx: any
   const scenario = await promptForScenario(ctx, inferredScenario);
   if (!scenario) return null;
 
-  if (!referenceRunInputs.length && interactiveResolve) {
-    const prompted = await promptForReferenceRuns(ctx, referenceRunInputs, inferredReferences.latest, inferredReferences.fresh);
-    if (prompted == null) return null;
-    referenceRunInputs = prompted;
-  } else if (!referenceRunInputs.length && inferredReferences.latest) {
+  if (!referenceRunInputs.length && latestReferences) {
     const latest = await latestRunSummaries(1);
     referenceRunInputs = latest[0] ? [latest[0].path] : [];
+  } else if (!referenceRunInputs.length && interactiveResolve) {
+    const prompted = await promptForReferenceRuns(ctx, referenceRunInputs, latestReferences, freshReferences);
+    if (prompted == null) return null;
+    referenceRunInputs = prompted;
   }
 
   return { repoInput: repo, baselineRef, referenceRunInputs, scenario, shouldConfirm: interactiveResolve, userInstructions: text || undefined };
+}
+
+function cloneParsedArgs(parsed: ParsedArgs): ParsedArgs {
+  return {
+    subcommand: parsed.subcommand,
+    options: { ...parsed.options },
+    rest: [...parsed.rest],
+  };
+}
+
+function applyStartChange(parsed: ParsedArgs, changeText: string, cwd: string): ParsedArgs {
+  const next = cloneParsedArgs(parsed);
+  const change = parseArgs(`start ${changeText}`);
+  Object.assign(next.options, change.options);
+
+  const text = freeformText(change);
+  if (text) {
+    next.rest.push(...change.rest);
+
+    const scenarioId = inferScenarioId(text);
+    if (scenarioId) next.options.scenario = scenarioId;
+
+    const batchLimit = inferBatchLimit(text);
+    if (batchLimit) next.options["batch-limit"] = String(batchLimit);
+
+    const androidStartupMode = inferAndroidStartupMode(text);
+    if (androidStartupMode) next.options["android-startup-mode"] = androidStartupMode;
+
+    const repoInput = inferRepoInput(text, cwd);
+    if (repoInput) next.options.repo = repoInput;
+
+    const baselineRef = inferBaselineRef(text);
+    if (baselineRef) next.options.baseline = baselineRef;
+
+    const references = inferReferenceRunInputs(text);
+    if (references.fresh) {
+      next.options["no-reference-runs"] = true;
+      delete next.options["latest-reference-run"];
+      delete next.options["latest-reference-runs"];
+      delete next.options["reference-run"];
+      delete next.options["reference-runs"];
+      delete next.options["previous-run"];
+      delete next.options["previous-runs"];
+    } else if (references.latest) {
+      next.options["latest-reference-run"] = true;
+      delete next.options["no-reference-runs"];
+      delete next.options["reference-run"];
+      delete next.options["reference-runs"];
+      delete next.options["previous-run"];
+      delete next.options["previous-runs"];
+    } else if (references.inputs.length) {
+      next.options["reference-run"] = references.inputs.join(",");
+      delete next.options["reference-runs"];
+      delete next.options["previous-run"];
+      delete next.options["previous-runs"];
+      delete next.options["no-reference-runs"];
+      delete next.options["latest-reference-run"];
+      delete next.options["latest-reference-runs"];
+    }
+  }
+
+  return next;
 }
 
 async function writeRunReadme(config: RunConfig, baseline: BenchmarkResult): Promise<void> {
@@ -515,6 +651,10 @@ async function writeRunReadme(config: RunConfig, baseline: BenchmarkResult): Pro
   const workflowStep = isAndroid
     ? "The tool commits each attempt on its own branch, then switches to a fresh branch at the baseline for the next attempt. Keep decisions follow a Pareto policy across both Android variants."
     : "The tool commits each attempt on its own branch, then switches to a fresh branch at the baseline for the next attempt.";
+  const directed = isDirectedRunInstructions(config.userInstructions);
+  const directedWorkflowNote = directed
+    ? "\n\n**Directed run:** User instructions override generic exploration. Execute only the requested attempts in order. Do not invent extra mutations, wildcards, or exploratory attempts."
+    : "";
   const content = `# Sentry Java Autoresearch Run
 
 ## Objective
@@ -553,7 +693,7 @@ ${formatMetricSummary(baseline)}
 2. Call \`run_experiment\`.
 3. Call \`log_experiment\` with \`keep\`, \`discard\`, or \`crash\` and a short summary.
 4. ${workflowStep}
-5. Stop when \`log_experiment\` says the batch is complete.
+5. Stop when \`log_experiment\` says the batch is complete.${directedWorkflowNote}
 
 The benchmark harness and state live under \`.autoresearch/\`. Android raw traces/artifacts live under the artifact root. Keep SDK diffs focused on production code changes. Do not stack a new candidate on top of a previously kept candidate.
 
@@ -695,13 +835,22 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
     const nextAttemptNumber = (config?.attemptNumberOffset ?? 0) + count + 1;
     const nextAttemptId = attemptIdForNumber(nextAttemptNumber);
     const referenceContext = formatReferenceRunContext(config?.referenceRuns ?? []);
+    const directed = isDirectedRunInstructions(config?.userInstructions);
+    const userInstructionSection = config?.userInstructions
+      ? directed
+        ? `Directed user instructions (override generic exploration; execute only these requested attempts in order, with no extra mutations or wildcards):\n${config.userInstructions}\n\n`
+        : `User instructions (follow closely):\n${config.userInstructions}\n\n`
+      : "";
+    const closingGuidance = directed
+      ? "Do not invent new optimization ideas or random mutation benchmarks; stop after the requested attempts or when log_experiment reports batch completion."
+      : "Focus on new optimization ideas that are not already represented above. Stop and summarize when log_experiment reports batch completion.";
     const scenarioLine = config?.runnerType === "android-pocket-casts-perfetto"
       ? `Scenario: android-pocket-casts-startup. Optimize Sentry Android SDK overhead in the generated Pocket Casts benchmark app. Startup is scored from Perfetto android_startups metrics. Every sample clears app data first, skips onboarding, and calls reportFullyDrawn at first pre-draw so attempts compare SDK changes rather than app-state drift. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}.`
       : config?.runnerType === "android-init-perfetto"
         ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; Android startup mode is ${config.androidStartupMode ?? "first-run"}; variants are measured in an interleaved order against the initial baseline. Every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
         : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured.";
     return {
-      systemPrompt: `${event.systemPrompt}\n\n# Autoresearch Run Context\nYou are in an autoresearch worktree. ${scenarioLine} Read autoresearch.md, modify SDK code only, then use run_experiment and log_experiment for each candidate. Each candidate must be an independent patch against baseline ${config?.baselineSha ?? "unknown"}; do not stack changes on top of previous winners. log_experiment commits every attempt on its own branch, then switches to a fresh baseline branch for the next attempt. Current run: ${config?.runId ?? "unknown"}. Experiments: ${count}/${config?.batchLimit ?? "?"}. Next attempt ID: ${nextAttemptId}. Current best standalone candidate: ${best ? formatMetricSummary(best) : "unknown"}.\n\nReferenced previous attempts to avoid repeating:\n${referenceContext}\n\n${config?.userInstructions ? `User instructions (follow closely):\n${config.userInstructions}\n\n` : ``}Focus on new optimization ideas that are not already represented above. Stop and summarize when log_experiment reports batch completion.`,
+      systemPrompt: `${event.systemPrompt}\n\n# Autoresearch Run Context\nYou are in an autoresearch worktree. ${scenarioLine} Read autoresearch.md, modify SDK code only, then use run_experiment and log_experiment for each candidate. Each candidate must be an independent patch against baseline ${config?.baselineSha ?? "unknown"}; do not stack changes on top of previous winners. log_experiment commits every attempt on its own branch, then switches to a fresh baseline branch for the next attempt. Current run: ${config?.runId ?? "unknown"}. Experiments: ${count}/${config?.batchLimit ?? "?"}. Next attempt ID: ${nextAttemptId}. Current best standalone candidate: ${best ? formatMetricSummary(best) : "unknown"}.\n\nReferenced previous attempts to avoid repeating:\n${referenceContext}\n\n${userInstructionSection}${closingGuidance}`,
     };
   });
 
@@ -829,63 +978,153 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         return;
       }
 
-      const startInputs = await resolveStartInputs(pi, parsed, ctx);
-      if (!startInputs) {
-        ctx.ui.notify("Autoresearch start cancelled.", "warning");
-        return;
-      }
+      let draftParsed = cloneParsedArgs(parsed);
+      if (typeof draftParsed.options["run-id"] !== "string") draftParsed.options["run-id"] = defaultRunId();
 
-      const repo = startInputs.repoInput;
-      const baselineRef = startInputs.baselineRef;
-      const scenario = startInputs.scenario;
-      const baselineSha = await resolveRef(pi, repo, baselineRef, ctx.signal);
-      const runId = optionString(parsed.options, "run-id", defaultRunId());
-      const batchLimitFallback = inferBatchLimit(freeformText(parsed)) ?? 10;
-      const batchLimit = Math.max(1, Math.floor(optionNumber(parsed.options, "batch-limit", batchLimitFallback)));
-      const androidRunner = isAndroidRunner(scenario.runnerType);
-      const samples = Math.max(1, Math.floor(optionNumber(parsed.options, "samples", androidRunner ? 30 : 5)));
-      const warmups = Math.max(0, Math.floor(optionNumber(parsed.options, "warmups", 1)));
-      const thresholdDefault = scenario.regressionTolerance ?? (androidRunner ? 0.05 : 1.00);
-      const cpuWallRegressionThreshold = Math.max(0, optionNumber(parsed.options, "cpu-wall-regression-threshold", thresholdDefault));
-      const androidFirstCaptureGuardTolerance = scenario.runnerType === "android-init-perfetto"
-        ? Math.max(0, optionNumber(parsed.options, "android-first-capture-guard-tolerance", scenario.firstCaptureGuardTolerance ?? 0.20))
-        : undefined;
-      let androidStartupMode: RunConfig["androidStartupMode"] = androidRunner ? "first-run" : undefined;
-      if (scenario.runnerType === "android-init-perfetto") {
-        const resolvedStartupMode = await resolveAndroidStartupMode(ctx, parsed.options, freeformText(parsed), startInputs.shouldConfirm);
-        if (!resolvedStartupMode) {
+      let startPlan: any = null;
+      while (true) {
+        const startInputs = await resolveStartInputs(pi, draftParsed, ctx);
+        if (!startInputs) {
           ctx.ui.notify("Autoresearch start cancelled.", "warning");
           return;
         }
-        androidStartupMode = resolvedStartupMode;
-      }
-      const referenceRuns = await loadReferenceRuns(startInputs.referenceRunInputs);
-      const attemptOffset = attemptNumberOffset(referenceRuns);
-      const worktreePath = path.join(expandHome("~/repos/sentry-java-autoresearch"), runId);
-      const branchName = `autoresearch/${runId.replace(/[^A-Za-z0-9._/-]+/g, "-")}`;
-      const artifactRoot = androidRunner ? artifactRootForRun(runId) : undefined;
-      const pinnedAndroidSerial = typeof parsed.options["android-device"] === "string" ? parsed.options["android-device"] : undefined;
-      const androidDevice = androidRunner
-        ? await selectAndroidDevice(pi, ctx, pinnedAndroidSerial)
-        : null;
 
-      if (startInputs.shouldConfirm) {
-        const ok = await ctx.ui.confirm("Start autoresearch?", [
+        const repo = startInputs.repoInput;
+        const baselineRef = startInputs.baselineRef;
+        const scenario = startInputs.scenario;
+        const baselineSha = await resolveRef(pi, repo, baselineRef, ctx.signal);
+        const runId = optionString(draftParsed.options, "run-id", defaultRunId());
+        const instructionText = freeformText(draftParsed);
+        const directedRun = isDirectedRunInstructions(instructionText);
+        const batchLimitFallback = inferBatchLimit(instructionText) ?? 10;
+        const batchLimit = Math.max(1, Math.floor(optionNumber(draftParsed.options, "batch-limit", batchLimitFallback)));
+        const androidRunner = isAndroidRunner(scenario.runnerType);
+        const samples = Math.max(1, Math.floor(optionNumber(draftParsed.options, "samples", androidRunner ? 30 : 5)));
+        const warmups = Math.max(0, Math.floor(optionNumber(draftParsed.options, "warmups", 1)));
+        const thresholdDefault = scenario.regressionTolerance ?? (androidRunner ? 0.05 : 1.00);
+        const cpuWallRegressionThreshold = Math.max(0, optionNumber(draftParsed.options, "cpu-wall-regression-threshold", thresholdDefault));
+        const androidFirstCaptureGuardTolerance = scenario.runnerType === "android-init-perfetto"
+          ? Math.max(0, optionNumber(draftParsed.options, "android-first-capture-guard-tolerance", scenario.firstCaptureGuardTolerance ?? 0.20))
+          : undefined;
+        let androidStartupMode: RunConfig["androidStartupMode"] = androidRunner ? "first-run" : undefined;
+        if (scenario.runnerType === "android-init-perfetto") {
+          const resolvedStartupMode = await resolveAndroidStartupMode(ctx, draftParsed.options, instructionText, startInputs.shouldConfirm);
+          if (!resolvedStartupMode) {
+            ctx.ui.notify("Autoresearch start cancelled.", "warning");
+            return;
+          }
+          androidStartupMode = resolvedStartupMode;
+        }
+        const referenceRuns = await loadReferenceRuns(startInputs.referenceRunInputs);
+        const attemptOffset = attemptNumberOffset(referenceRuns);
+        const worktreePath = path.join(expandHome("~/repos/sentry-java-autoresearch"), runId);
+        const branchName = `autoresearch/${runId.replace(/[^A-Za-z0-9._/-]+/g, "-")}`;
+        const artifactRoot = androidRunner ? artifactRootForRun(runId) : undefined;
+        const pinnedAndroidSerial = typeof draftParsed.options["android-device"] === "string" ? draftParsed.options["android-device"] : undefined;
+        const androidDevice = androidRunner
+          ? await selectAndroidDevice(pi, ctx, pinnedAndroidSerial)
+          : null;
+
+        draftParsed.options.repo = repo;
+        draftParsed.options.baseline = baselineRef;
+        draftParsed.options.scenario = scenario.id;
+        if (referenceRuns.length) {
+          draftParsed.options["reference-run"] = referenceRuns.map((run) => run.path).join(",");
+          delete draftParsed.options["reference-runs"];
+          delete draftParsed.options["previous-run"];
+          delete draftParsed.options["previous-runs"];
+          delete draftParsed.options["no-reference-runs"];
+          delete draftParsed.options["latest-reference-run"];
+          delete draftParsed.options["latest-reference-runs"];
+        } else {
+          draftParsed.options["no-reference-runs"] = true;
+          delete draftParsed.options["reference-run"];
+          delete draftParsed.options["reference-runs"];
+          delete draftParsed.options["previous-run"];
+          delete draftParsed.options["previous-runs"];
+          delete draftParsed.options["latest-reference-run"];
+          delete draftParsed.options["latest-reference-runs"];
+        }
+        if (androidStartupMode) draftParsed.options["android-startup-mode"] = androidStartupMode;
+        if (androidDevice) draftParsed.options["android-device"] = androidDevice.serial;
+
+        startPlan = {
+          parsed: draftParsed,
+          startInputs,
+          repo,
+          baselineRef,
+          scenario,
+          baselineSha,
+          runId,
+          instructionText,
+          directedRun,
+          batchLimit,
+          androidRunner,
+          samples,
+          warmups,
+          cpuWallRegressionThreshold,
+          androidFirstCaptureGuardTolerance,
+          referenceRuns,
+          attemptOffset,
+          worktreePath,
+          branchName,
+          artifactRoot,
+          androidDevice,
+          androidStartupMode,
+        };
+
+        if (!startInputs.shouldConfirm) break;
+
+        const summary = [
           `Repo: ${repo}`,
           `Scenario: ${scenario.id} — ${scenario.name}`,
           `Baseline: ${baselineRef} -> ${baselineSha.slice(0, 12)}`,
           `Reference runs: ${referenceRuns.map((run) => run.runId).join(", ") || "none"}`,
-          `Attempts: ${attemptIdForNumber(attemptOffset + 1)}..${attemptIdForNumber(attemptOffset + batchLimit)}`,
+          `Attempts: ${attemptIdForNumber(attemptOffset + 1)}..${attemptIdForNumber(attemptOffset + batchLimit)}${directedRun ? " (directed by user instructions)" : ""}`,
           `Worktree: ${worktreePath}`,
           artifactRoot ? `Artifact root: ${artifactRoot}` : null,
           androidDevice ? `Android device: ${androidDevice.serial}${androidDevice.model ? ` (${androidDevice.model})` : ""}` : null,
           androidStartupMode ? `Android startup mode: ${androidStartupMode}` : null,
-        ].filter(Boolean).join("\n"));
-        if (!ok) {
+        ].filter(Boolean).join("\n");
+
+        const choice = await ctx.ui.select(`Start autoresearch?\n\n${summary}`, [
+          "Start autoresearch",
+          "Change something...",
+          "Cancel",
+        ]);
+        if (!choice || choice === "Cancel") {
           ctx.ui.notify("Autoresearch start cancelled.", "warning");
           return;
         }
+        if (choice === "Start autoresearch") break;
+
+        const changeText = (await ctx.ui.input("What should change?", "e.g. use secondary-clean, make it 7 attempts, use --scenario android-init"))?.trim();
+        if (changeText) draftParsed = applyStartChange(draftParsed, changeText, ctx.cwd);
       }
+
+      const {
+        parsed: resolvedParsed,
+        startInputs,
+        repo,
+        baselineRef,
+        scenario,
+        baselineSha,
+        runId,
+        directedRun,
+        batchLimit,
+        androidRunner,
+        samples,
+        warmups,
+        cpuWallRegressionThreshold,
+        androidFirstCaptureGuardTolerance,
+        referenceRuns,
+        attemptOffset,
+        worktreePath,
+        branchName,
+        artifactRoot,
+        androidDevice,
+        androidStartupMode,
+      } = startPlan;
 
       if (await isDirty(pi, repo, ctx.signal)) {
         ctx.ui.notify(`Source repo has uncommitted changes; baseline still resolves to ${baselineSha}.`, "warning");
@@ -944,7 +1183,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       const firstAttemptBranchName = attemptBranchName(config, firstAttemptId);
       await switchToAttemptBranch(pi, worktreePath, firstAttemptBranchName, baselineSha, ctx.signal);
       activeConfig = config;
-      const workerLaunch = parsed.options["no-worker"] === true ? null : await launchWorkerPane(pi, worktreePath, config.userInstructions);
+      const workerLaunch = resolvedParsed.options["no-worker"] === true ? null : await launchWorkerPane(pi, worktreePath, config.userInstructions);
       const workerLine = workerLaunch == null
         ? "Worker: not launched (--no-worker)"
         : workerLaunch.launched
@@ -954,7 +1193,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       ctx.ui.setWidget("autoresearch", [
         "━━ Autoresearch Running ━━",
         `Run: ${runId}`,
-        `Attempts: ${firstAttemptId}..${attemptIdForNumber(attemptOffset + batchLimit)}`,
+        `Attempts: ${firstAttemptId}..${attemptIdForNumber(attemptOffset + batchLimit)}${directedRun ? " (directed)" : ""}`,
         `Scenario: ${scenario.id}`,
         `Startup mode: ${androidStartupMode ?? "n/a"}`,
         `Branch: ${firstAttemptBranchName}`,
@@ -1099,7 +1338,8 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       let batchComplete = experimentNumber >= config.batchLimit;
       let batchExtended = false;
       let addedBatchSize = 0;
-      if (batchComplete && (ctx as any).hasUI !== false) {
+      const directed = isDirectedRunInstructions(config.userInstructions);
+      if (batchComplete && !directed && (ctx as any).hasUI !== false) {
         const defaultBatchSize = Math.max(1, Math.floor(config.batchSize ?? config.batchLimit));
         const choice = await ctx.ui.select("Autoresearch batch complete. Continue with another batch?", [
           "No — stop and summarize",
