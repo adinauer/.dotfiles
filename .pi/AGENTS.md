@@ -43,22 +43,3 @@ find /Users/adinauer/dev/obsidian/Sentry/Features -name '<filename>' -type f
 - **Never use `git push --force` or `git push --force-with-lease`.**
   Use regular `git push` only. If a push is rejected, pull and merge (or rebase locally) first, then push normally.
 
-## GitHub Stack Utility
-
-For repo workflows with a collection PR, include the collection branch as the bottom stack layer above `main`:
-
-```bash
-gh stack init --base main <collection-branch> <pr-1-branch> [<pr-2-branch> ...]
-gh stack submit --auto
-gh stack view --short
-```
-
-Expected shape:
-
-```text
-<pr-1-branch> ○ #PR1
-├ <collection-branch> ○ #COLLECTION
-└ main
-```
-
-Do **not** initialize with the collection branch as `--base`; that makes it the trunk and omits the collection PR from GitHub's Stack UI. `gh stack link --base main <collection-pr> <stack-prs...>` is only for repairing an incorrectly-created stack, not the normal flow.
