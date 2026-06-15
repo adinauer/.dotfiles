@@ -20,6 +20,7 @@ items=(
   "List All PRs|display-popup -E -w 90% -h 90% -d '$PANE_PATH' '~/.local/bin/mypr --verbose'"
   "CI Checks|display-popup -E -w 80% -h 80% -d '$PANE_PATH' '~/.local/bin/gh-checks-fzf'"
   "Claude Sessions|display-popup -E -w 80% -h 60% '~/.local/bin/claude-sessions'"
+  "Favorite Windows|display-popup -E -w 80% -h 80% '~/.local/bin/tmux-fzf-switch --favorites'"
   "Begin Working|display-popup -E -w 40% -h 30% '~/.local/bin/timetrack-capture --begin'"
   "End Working|display-popup -E -w 40% -h 30% '~/.local/bin/timetrack-capture --end'"
   "Working Times Today|display-popup -E -w 60% -h 40% '~/.local/bin/timetrack-today-popup'"
