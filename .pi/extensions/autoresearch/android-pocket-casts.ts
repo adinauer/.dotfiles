@@ -361,6 +361,60 @@ async function ensureTraceProcessor(pi: ExtensionAPI, signal?: AbortSignal): Pro
   return binary;
 }
 
+function extractDexoptState(dump: string): string {
+  const lines = dump.split(/\r?\n/);
+  const start = lines.findIndex((line) => line.trim() === "Dexopt state:");
+  if (start < 0) return "";
+
+  const section: string[] = [];
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (i > start && line.length > 0 && !line.startsWith(" ") && section.length > 1) break;
+    section.push(line);
+  }
+  return section.join("\n").trimEnd();
+}
+
+function dexoptStatuses(dexoptState: string): string[] {
+  return [...dexoptState.matchAll(/\[status=([^\]]+)\]/g)].map((match) => match[1]!).filter(Boolean);
+}
+
+function dexoptReasons(dexoptState: string): string[] {
+  return [...dexoptState.matchAll(/\[reason=([^\]]+)\]/g)].map((match) => match[1]!).filter(Boolean);
+}
+
+async function compileAndVerifyPocketCastsPackage(
+  pi: ExtensionAPI,
+  serial: string,
+  signal?: AbortSignal,
+  onUpdate?: (update: any) => void,
+): Promise<void> {
+  onUpdate?.({ content: [{ type: "text", text: "Compiling Pocket Casts APK before measurement with ART compiler filter speed" }] });
+  const compile = await adb(pi, serial, ["shell", "cmd", "package", "compile", "-m", "speed", "-f", "--full", "-v", POCKET_CASTS.packageName], signal, 5 * 60 * 1000);
+
+  const dump = await adbOutput(pi, serial, ["shell", "cmd", "package", "dump", POCKET_CASTS.packageName], signal, 60_000);
+  const dexoptState = extractDexoptState(dump);
+  const statuses = dexoptStatuses(dexoptState);
+  const reasons = dexoptReasons(dexoptState);
+  if (!dexoptState || statuses.length === 0 || reasons.length === 0) {
+    throw new Error(`Could not verify Pocket Casts dexopt state after package compile.\nCompile output:\n${truncateText(`${compile.stdout ?? ""}\n${compile.stderr ?? ""}`, 2000)}\nPackage dump:\n${truncateText(dump, 4000)}`);
+  }
+
+  if (reasons.some((reason) => reason !== "cmdline")) {
+    throw new Error(`Pocket Casts dexopt verification failed after package compile. Expected dexopt reason cmdline, got ${[...new Set(reasons)].join(", ")}.\n${dexoptState}`);
+  }
+
+  const uniqueStatuses = [...new Set(statuses)].join(", ");
+  if (statuses.some((status) => status !== "speed")) {
+    onUpdate?.({
+      content: [{
+        type: "text",
+        text: `Pocket Casts ART compile completed, but the device reported dexopt status ${uniqueStatuses} instead of speed. Continuing with verified cmdline dexopt state.`,
+      }],
+    });
+  }
+}
+
 async function queryStartupDuration(pi: ExtensionAPI, tracePath: string, variant: PocketCastsRuntime, signal?: AbortSignal): Promise<{ durationMs: number; rawOutput: string }> {
   const traceProcessor = await ensureTraceProcessor(pi, signal);
   const escapedPackage = variant.packageName.replace(/'/g, "''");
@@ -473,7 +527,7 @@ export async function runPocketCastsBenchmark(
 
     onUpdate?.({ content: [{ type: "text", text: `Installing Pocket Casts benchmark APK on ${serial}` }] });
     await adb(pi, serial, ["install", "-r", apk], signal, 5 * 60 * 1000);
-    await adb(pi, serial, ["shell", "cmd", "package", "compile", "-m", "speed", "-f", POCKET_CASTS.packageName], signal, 5 * 60 * 1000).catch(() => undefined);
+    await compileAndVerifyPocketCastsPackage(pi, serial, signal, onUpdate);
 
     const perfettoConfigPath = path.join(scenario.path, "perfetto.pbtx");
     onUpdate?.({ content: [{ type: "text", text: "Checking Android Perfetto trace output support" }] });
