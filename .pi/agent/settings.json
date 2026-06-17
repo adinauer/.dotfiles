@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "0.79.3",
+  "lastChangelogVersion": "0.79.6",
   "defaultProvider": "openai-codex",
   "defaultModel": "gpt-5.5",
   "defaultThinkingLevel": "high",
@@ -16,5 +16,6 @@
     "openai-codex/gpt-5.4",
     "openai-codex/gpt-5.3-codex",
     "anthropic/claude-opus-4-8"
-  ]
+  ],
+  "theme": "dark"
 }
