@@ -15,6 +15,12 @@ _sq_default=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|ref
 _sq_default=${_sq_default:-main}
 _sq_current=$(git branch --show-current)
 
+_sq_slugify() {
+  printf '%s' "$1" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+}
+
 # Step 1: Choose base
 _sq_choice=$(printf "%s\n" \
   "${_sq_default} (default branch)" \
@@ -61,16 +67,40 @@ esac
 
 # Step 2: Topic
 echo ""
+_sq_window_name=""
+_sq_scratch_desc=""
+_sq_scratch_slug=""
 _sq_features_dir="$HOME/dev/obsidian/Sentry/Features"
 _sq_topic_options=$(ls -1 "$_sq_features_dir" 2>/dev/null | sort)
+_sq_no_topic_label="⊘ No topic / scratch"
 _sq_new_label="⊕ New topic..."
 
-_sq_topic_choice=$(printf "%s\n%s" "$_sq_new_label" "$_sq_topic_options" \
-  | fzf --layout=reverse --height=20 --header="Topic:" --no-info)
+_sq_topic_choice=$(
+  {
+    printf "%s\n" "$_sq_no_topic_label" "$_sq_new_label"
+    if [[ -n "$_sq_topic_options" ]]; then
+      printf "%s\n" "$_sq_topic_options"
+    fi
+  } | fzf --layout=reverse --height=20 --header="Topic:" --no-info
+)
 
 if [[ -z "$_sq_topic_choice" ]]; then
-  echo "Error: topic is required"
-  return 1 2>/dev/null || exit 1
+  return 0 2>/dev/null || exit 0
+elif [[ "$_sq_topic_choice" == "$_sq_no_topic_label" ]]; then
+  printf "What are you doing? (optional): "
+  read -r _sq_scratch_desc
+
+  if [[ -n "$_sq_scratch_desc" ]]; then
+    _sq_scratch_slug=$(_sq_slugify "$_sq_scratch_desc")
+  fi
+
+  if [[ -n "$_sq_scratch_slug" ]]; then
+    _sq_topic="scratch-${_sq_scratch_slug}"
+    _sq_window_name="$_sq_scratch_desc"
+  else
+    _sq_topic="scratch-$(date +%Y%m%d-%H%M%S)"
+    _sq_window_name="scratch"
+  fi
 elif [[ "$_sq_topic_choice" == "$_sq_new_label" ]]; then
   printf "New topic slug: "
   read -r _sq_topic
@@ -83,12 +113,14 @@ else
 fi
 
 # Optional subtopic
-printf "Subtopic (optional, enter to skip): "
-read -r _sq_subtopic
-if [[ -n "$_sq_subtopic" ]]; then
-  _sq_window_name="${_sq_topic}/${_sq_subtopic}"
-else
-  _sq_window_name="$_sq_topic"
+if [[ -z "$_sq_window_name" ]]; then
+  printf "Subtopic (optional, enter to skip): "
+  read -r _sq_subtopic
+  if [[ -n "$_sq_subtopic" ]]; then
+    _sq_window_name="${_sq_topic}/${_sq_subtopic}"
+  else
+    _sq_window_name="$_sq_topic"
+  fi
 fi
 
 _sq_dest="$HOME/repos/side-quests/${_sq_repo}/${_sq_topic}"
