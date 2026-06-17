@@ -237,7 +237,8 @@ function parseReferenceRunInputs(options: Record<string, string | true>): string
 }
 
 function resolveReferenceRunPath(input: string): string {
-  const expanded = expandHome(input);
+  const normalized = cleanUrlToken(input).replace(/\/(autoresearch-report\.html|autoresearch-results-presentation\.html)$/, "");
+  const expanded = expandHome(normalized);
   if (path.isAbsolute(expanded) || expanded.includes("/")) return path.resolve(expanded);
   return path.join(expandHome("~/repos/sentry-java-autoresearch"), expanded);
 }
@@ -352,15 +353,21 @@ function inferRepoInput(text: string, cwd: string): string | null {
   return null;
 }
 
+function isBaselineRefToken(token: string): boolean {
+  if (!token || /^(latest|last|previous|prev|run|scratch|fresh)$/i.test(token)) return false;
+  if (/^file:\/\//i.test(token) || token.includes("autoresearch-report.html") || token.includes("autoresearch-results-presentation.html")) return false;
+  if (token.includes("sentry-java-autoresearch/")) return false;
+  if (token.startsWith("/") || token.startsWith("~")) return false;
+  return /^(origin\/|main$|master$|[a-f0-9]{7,40}$|[A-Za-z0-9._-]+\/[A-Za-z0-9._\/-]+$)/i.test(token) &&
+    !/^20\d{6}t\d{6}z-[a-z0-9]+$/i.test(token);
+}
+
 function inferBaselineRef(text: string): string | null {
   const labeled = cleanFreeformToken(text.match(/\b(?:baseline|base|from|branch|ref)\s+([^\s,;]+)/i)?.[1] ?? "");
-  if (labeled && !/^(latest|last|previous|prev|run|scratch|fresh)$/i.test(labeled)) return labeled;
+  if (isBaselineRefToken(labeled)) return labeled;
 
   const tokens = text.split(/\s+/).map(cleanFreeformToken);
-  return tokens.find((token) =>
-    /^(origin\/|main$|master$|[a-f0-9]{7,40}$)/i.test(token) &&
-    !/^20\d{6}t\d{6}z-[a-z0-9]+$/i.test(token)
-  ) ?? null;
+  return tokens.find(isBaselineRefToken) ?? null;
 }
 
 function cleanUrlToken(token: string): string {
@@ -644,7 +651,7 @@ async function writeRunReadme(config: RunConfig, baseline: BenchmarkResult): Pro
   const paths = runPaths(config.worktreePath);
   const isAndroid = isAndroidRunner(config.runnerType);
   const objective = config.runnerType === "android-pocket-casts-perfetto"
-    ? "Reduce Sentry Android SDK overhead in a real open-source app startup path. The scenario builds a generated Pocket Casts benchmark copy, adds direct `SentryAndroid.init`, disables unrelated startup network/background systems consistently for every sample, clears app data before every startup sample, skips onboarding in benchmark mode, calls `reportFullyDrawn()` at first pre-draw, and scores cold startup from Perfetto `android_startups` metrics."
+    ? "Reduce Sentry Android SDK overhead in a real open-source app startup path. The scenario builds a generated Pocket Casts benchmark copy, adds direct `SentryAndroid.init`, disables unrelated startup network/background systems consistently for every sample, clears app data before every startup sample, skips onboarding in benchmark mode, calls `reportFullyDrawn()` at first pre-draw, scores cold startup from Perfetto `android_startups` metrics, and runs a post-start first captured event guard."
     : isAndroid
       ? "Reduce Android app startup overhead from adding Sentry. Manual cold startup and auto-provider cold startup are co-primary and both are scored from Perfetto `android_startups` metrics. Every sample also runs a post-start first captured event guard; first-capture duration and Sentry executor delay must not regress. Harness app-startup slices and direct `SentryAndroid.init` timing are diagnostic only. A separate btrace diagnostic trace is captured after scored samples for method-level analysis only. Do not add production SDK trace hooks for measurement."
       : "Reduce JVM/core Sentry Java SDK allocation and GC overhead for the mixed workload in this worktree. The scenario measures both performance-disabled and performance-enabled variants. CPU and wall time are guardrails, not the primary score. Do not optimize Android or Spring Boot for this v1 run.";
@@ -845,7 +852,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       ? "Do not invent new optimization ideas or random mutation benchmarks; stop after the requested attempts or when log_experiment reports batch completion."
       : "Focus on new optimization ideas that are not already represented above. Stop and summarize when log_experiment reports batch completion.";
     const scenarioLine = config?.runnerType === "android-pocket-casts-perfetto"
-      ? `Scenario: android-pocket-casts-startup. Optimize Sentry Android SDK overhead in the generated Pocket Casts benchmark app. Startup is scored from Perfetto android_startups metrics. Every sample clears app data first, skips onboarding, and calls reportFullyDrawn at first pre-draw so attempts compare SDK changes rather than app-state drift. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}.`
+      ? `Scenario: android-pocket-casts-startup. Optimize Sentry Android SDK overhead in the generated Pocket Casts benchmark app. Startup is scored from Perfetto android_startups metrics. Every sample clears app data first, skips onboarding, calls reportFullyDrawn at first pre-draw, and runs a post-start first captured event guard so attempts compare SDK changes rather than app-state drift. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}.`
       : config?.runnerType === "android-init-perfetto"
         ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; Android startup mode is ${config.androidStartupMode ?? "first-run"}; variants are measured in an interleaved order against the initial baseline. Every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
         : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured.";
@@ -1003,8 +1010,8 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         const warmups = Math.max(0, Math.floor(optionNumber(draftParsed.options, "warmups", 1)));
         const thresholdDefault = scenario.regressionTolerance ?? (androidRunner ? 0.05 : 1.00);
         const cpuWallRegressionThreshold = Math.max(0, optionNumber(draftParsed.options, "cpu-wall-regression-threshold", thresholdDefault));
-        const androidFirstCaptureGuardTolerance = scenario.runnerType === "android-init-perfetto"
-          ? Math.max(0, optionNumber(draftParsed.options, "android-first-capture-guard-tolerance", scenario.firstCaptureGuardTolerance ?? 0.20))
+        const androidFirstCaptureGuardTolerance = androidRunner && scenario.firstCaptureGuardTolerance != null
+          ? Math.max(0, optionNumber(draftParsed.options, "android-first-capture-guard-tolerance", scenario.firstCaptureGuardTolerance))
           : undefined;
         let androidStartupMode: RunConfig["androidStartupMode"] = androidRunner ? "first-run" : undefined;
         if (scenario.runnerType === "android-init-perfetto") {

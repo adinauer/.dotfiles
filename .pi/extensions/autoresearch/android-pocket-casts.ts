@@ -23,6 +23,9 @@ interface PocketCastsRuntime {
   activityName: string;
   assembleTask: string;
   apkPath: string;
+  firstCaptureTraceSection: string;
+  firstCaptureExecutorSubmitTraceSection: string;
+  firstCaptureExecutorTaskTraceSection: string;
 }
 
 interface PerfettoCaptureMode {
@@ -41,6 +44,9 @@ const POCKET_CASTS: PocketCastsRuntime = {
   activityName: "au.com.shiftyjelly.pocketcasts.ui.MainActivity",
   assembleTask: ":app:assembleDebugProd",
   apkPath: "app/build/outputs/apk/debugProd/app-debugProd.apk",
+  firstCaptureTraceSection: "autoresearch.pocket-casts.first-capture.capture-exception",
+  firstCaptureExecutorSubmitTraceSection: "autoresearch.pocket-casts.first-capture.executor-submit-marker",
+  firstCaptureExecutorTaskTraceSection: "autoresearch.pocket-casts.first-capture.executor-task",
 };
 
 function shellQuote(value: string): string {
@@ -139,6 +145,20 @@ async function patchPocketCastsBenchmarkCopy(root: string): Promise<void> {
     path.join(root, "build.gradle.kts"),
     `    configurations.configureEach {\n        // Exclude the NDK from the Sentry Android SDK as we don't use it.`,
     `    configurations.configureEach {\n        val autoresearchSentryVersion = System.getenv("AUTORESEARCH_SENTRY_VERSION")\n        if (!autoresearchSentryVersion.isNullOrBlank()) {\n            resolutionStrategy.eachDependency {\n                if (requested.group == "io.sentry") {\n                    useVersion(autoresearchSentryVersion)\n                    because("autoresearch evaluates candidate Sentry artifacts from the per-run Maven repository")\n                }\n            }\n        }\n\n        // Exclude the NDK from the Sentry Android SDK as we don't use it.`,
+  );
+
+  await replaceRequired(
+    path.join(root, "app", "src", "main", "AndroidManifest.xml"),
+    `            tools:replace="android:supportsRtl,android:allowBackup">\n\n    <meta-data`,
+    `            tools:replace="android:supportsRtl,android:allowBackup">\n\n        <receiver\n                android:name=".AutoresearchFirstCaptureReceiver"\n                android:exported="true"/>\n\n    <meta-data`,
+  );
+
+  const receiverDir = path.join(root, "app", "src", "main", "java", "au", "com", "shiftyjelly", "pocketcasts");
+  await ensureDir(receiverDir);
+  await fsp.writeFile(
+    path.join(receiverDir, "AutoresearchFirstCaptureReceiver.java"),
+    `package au.com.shiftyjelly.pocketcasts;\n\nimport android.content.BroadcastReceiver;\nimport android.content.Context;\nimport android.content.Intent;\nimport android.os.SystemClock;\nimport android.os.Trace;\nimport android.util.Log;\nimport io.sentry.Sentry;\nimport io.sentry.protocol.SentryId;\nimport java.util.concurrent.RejectedExecutionException;\n\npublic final class AutoresearchFirstCaptureReceiver extends BroadcastReceiver {\n  private static final String VARIANT = "pocket-casts-debugprod-cold-start";\n  private static final String METRIC_NAME = "post-start first capture guard";\n  private static final String TRACE_PREFIX = "autoresearch.pocket-casts";\n\n  @Override\n  public void onReceive(Context context, Intent intent) {\n    long captureStartNs = SystemClock.elapsedRealtimeNanos();\n    SentryId eventId = SentryId.EMPTY_ID;\n\n    Trace.beginSection(TRACE_PREFIX + ".first-capture.capture-exception");\n    try {\n      eventId = Sentry.captureException(new RuntimeException("Autoresearch Pocket Casts first capture guard"));\n    } finally {\n      Trace.endSection();\n    }\n\n    long captureEndNs = SystemClock.elapsedRealtimeNanos();\n    final SentryId capturedEventId = eventId;\n    Trace.beginSection(TRACE_PREFIX + ".first-capture.executor-submit-marker");\n    Trace.endSection();\n\n    try {\n      Sentry.getCurrentScopes()\n          .getOptions()\n          .getExecutorService()\n          .submit(\n              () -> {\n                long executorRunNs = SystemClock.elapsedRealtimeNanos();\n                Trace.beginSection(TRACE_PREFIX + ".first-capture.executor-task");\n                Trace.endSection();\n                Log.i(\n                    "Autoresearch",\n                    "AUTORESEARCH_FIRST_CAPTURE_RESULT_JSON={\\\"variant\\\":\\\""\n                        + VARIANT\n                        + "\\\",\\\"metricName\\\":\\\""\n                        + METRIC_NAME\n                        + "\\\",\\\"eventId\\\":\\\""\n                        + capturedEventId\n                        + "\\\",\\\"captureExceptionMs\\\":"\n                        + ((captureEndNs - captureStartNs) / 1000000.0d)\n                        + ",\\\"executorAfterCaptureDelayMs\\\":"\n                        + ((executorRunNs - captureEndNs) / 1000000.0d)\n                        + "}");\n              });\n    } catch (RejectedExecutionException e) {\n      Log.e("Autoresearch", "AUTORESEARCH_FIRST_CAPTURE_ERROR variant=" + VARIANT, e);\n    }\n  }\n}\n`,
+    "utf8",
   );
 
   const appFile = path.join(root, "app", "src", "main", "java", "au", "com", "shiftyjelly", "pocketcasts", "PocketCastsApplication.kt");
@@ -415,23 +435,131 @@ async function compileAndVerifyPocketCastsPackage(
   }
 }
 
-async function queryStartupDuration(pi: ExtensionAPI, tracePath: string, variant: PocketCastsRuntime, signal?: AbortSignal): Promise<{ durationMs: number; rawOutput: string }> {
+function parseFirstCaptureResultFromLogcat(output: string): { captureExceptionMs: number; executorAfterCaptureDelayMs: number; raw: string } | null {
+  const lines = output.split(/\r?\n/).filter((line) => line.includes("AUTORESEARCH_FIRST_CAPTURE_RESULT_JSON="));
+  for (const line of lines.reverse()) {
+    const json = line.slice(line.indexOf("AUTORESEARCH_FIRST_CAPTURE_RESULT_JSON=") + "AUTORESEARCH_FIRST_CAPTURE_RESULT_JSON=".length).trim();
+    try {
+      const parsed = JSON.parse(json);
+      if (
+        parsed.variant === POCKET_CASTS.id &&
+        Number.isFinite(Number(parsed.captureExceptionMs)) &&
+        Number.isFinite(Number(parsed.executorAfterCaptureDelayMs))
+      ) {
+        return {
+          captureExceptionMs: Number(parsed.captureExceptionMs),
+          executorAfterCaptureDelayMs: Number(parsed.executorAfterCaptureDelayMs),
+          raw: line,
+        };
+      }
+    } catch {
+      // Keep scanning older logcat lines.
+    }
+  }
+  return null;
+}
+
+async function triggerFirstCaptureGuard(pi: ExtensionAPI, serial: string, signal?: AbortSignal): Promise<void> {
+  await adb(
+    pi,
+    serial,
+    [
+      "shell",
+      "am",
+      "broadcast",
+      "-a",
+      "io.sentry.autoresearch.pocketcasts.FIRST_CAPTURE_GUARD",
+      "-n",
+      `${POCKET_CASTS.packageName}/au.com.shiftyjelly.pocketcasts.AutoresearchFirstCaptureReceiver`,
+    ],
+    signal,
+    30_000,
+  );
+}
+
+async function waitForFirstCaptureResult(
+  pi: ExtensionAPI,
+  serial: string,
+  signal?: AbortSignal,
+): Promise<{ captureExceptionMs: number; executorAfterCaptureDelayMs: number; raw: string }> {
+  for (let i = 0; i < 30; i++) {
+    const output = await adbOutput(pi, serial, ["logcat", "-d", "-s", "Autoresearch:V", "*:S"], signal, 30_000);
+    const parsed = parseFirstCaptureResultFromLogcat(output);
+    if (parsed) return parsed;
+    await sleep(500);
+  }
+  const output = await adbOutput(pi, serial, ["logcat", "-d", "-s", "Autoresearch:V", "*:S"], signal, 30_000).catch(() => "");
+  throw new Error(`Timed out waiting for ${POCKET_CASTS.id} AUTORESEARCH_FIRST_CAPTURE_RESULT_JSON. logcat:\n${truncateText(output, 4000)}`);
+}
+
+async function queryPocketCastsMetrics(
+  pi: ExtensionAPI,
+  tracePath: string,
+  variant: PocketCastsRuntime,
+  fallbackFirstCaptureMs: number,
+  fallbackExecutorAfterCaptureDelayMs: number,
+  signal?: AbortSignal,
+): Promise<{ durationMs: number; firstCaptureMs: number; executorAfterCaptureDelayMs: number; rawOutput: string }> {
   const traceProcessor = await ensureTraceProcessor(pi, signal);
   const escapedPackage = variant.packageName.replace(/'/g, "''");
+  const escapedFirstCaptureTraceSection = variant.firstCaptureTraceSection.replace(/'/g, "''");
+  const escapedExecutorSubmitTraceSection = variant.firstCaptureExecutorSubmitTraceSection.replace(/'/g, "''");
+  const escapedExecutorTaskTraceSection = variant.firstCaptureExecutorTaskTraceSection.replace(/'/g, "''");
   const query = `
 include perfetto module android.startup.startups;
-select 'AUTORESEARCH_PERFETTO_METRIC=' || printf('%.6f', dur / 1000000.0) || ' source=android_startups'
-from android_startups
-where package = '${escapedPackage}' and dur > 0
-order by ts desc
-limit 1;
+with startup as (
+  select dur / 1000000.0 as duration_ms
+  from android_startups
+  where package = '${escapedPackage}' and dur > 0
+  order by ts desc
+  limit 1
+), first_capture as (
+  select dur / 1000000.0 as duration_ms
+  from slice
+  where name = '${escapedFirstCaptureTraceSection}' and dur > 0
+  order by ts desc
+  limit 1
+), executor_submit_marker as (
+  select ts
+  from slice
+  where name = '${escapedExecutorSubmitTraceSection}'
+  order by ts desc
+  limit 1
+), executor_task as (
+  select ts
+  from slice
+  where name = '${escapedExecutorTaskTraceSection}'
+  order by ts desc
+  limit 1
+), executor_delay as (
+  select (executor_task.ts - executor_submit_marker.ts) / 1000000.0 as duration_ms
+  from executor_submit_marker join executor_task on true
+  where executor_task.ts >= executor_submit_marker.ts
+)
+select 'AUTORESEARCH_PERFETTO_METRIC=' || printf('%.6f', duration_ms) || ' source=android_startups' from startup
+union all
+select 'AUTORESEARCH_PERFETTO_FIRST_CAPTURE=' || printf('%.6f', duration_ms) from first_capture
+union all
+select 'AUTORESEARCH_PERFETTO_EXECUTOR_AFTER_CAPTURE_DELAY=' || printf('%.6f', duration_ms) from executor_delay;
 `.trim();
   const result = await pi.exec(traceProcessor, ["query", tracePath, query], { signal, timeout: 2 * 60 * 1000 });
   const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
   if (result.code !== 0) throw new Error(`trace_processor failed for ${variant.packageName}\n${truncateText(output, 4000)}`);
-  const match = output.match(/AUTORESEARCH_PERFETTO_METRIC=([0-9]+(?:\.[0-9]+)?)/);
-  if (!match) throw new Error(`Perfetto trace did not contain an android_startups duration for ${variant.packageName}\n${truncateText(output, 4000)}`);
-  return { durationMs: Number(match[1]), rawOutput: output };
+  const startupMatch = output.match(/AUTORESEARCH_PERFETTO_METRIC=([0-9]+(?:\.[0-9]+)?)/);
+  if (!startupMatch) throw new Error(`Perfetto trace did not contain an android_startups duration for ${variant.packageName}\n${truncateText(output, 4000)}`);
+
+  const firstCaptureMatch = output.match(/AUTORESEARCH_PERFETTO_FIRST_CAPTURE=([0-9]+(?:\.[0-9]+)?)/);
+  const executorDelayMatch = output.match(/AUTORESEARCH_PERFETTO_EXECUTOR_AFTER_CAPTURE_DELAY=([0-9]+(?:\.[0-9]+)?)/);
+  const fallbackOutput = !firstCaptureMatch || !executorDelayMatch
+    ? `\nAUTORESEARCH_FIRST_CAPTURE_GUARD_SOURCE=logcat-clock fallback; Perfetto app slices missing for ${variant.packageName}`
+    : "";
+
+  return {
+    durationMs: Number(startupMatch[1]),
+    firstCaptureMs: firstCaptureMatch ? Number(firstCaptureMatch[1]) : fallbackFirstCaptureMs,
+    executorAfterCaptureDelayMs: executorDelayMatch ? Number(executorDelayMatch[1]) : fallbackExecutorAfterCaptureDelayMs,
+    rawOutput: `${output}${fallbackOutput}`,
+  };
 }
 
 async function runPocketCastsSample(
@@ -443,7 +571,7 @@ async function runPocketCastsSample(
   perfettoConfigPath: string,
   perfettoCaptureMode: PerfettoCaptureMode,
   signal?: AbortSignal,
-): Promise<{ durationMs: number; traceRelative: string; traceAbsolute: string; raw: string }> {
+): Promise<{ durationMs: number; firstCaptureMs: number; executorAfterCaptureDelayMs: number; traceRelative: string; traceAbsolute: string; raw: string }> {
   const sampleName = sampleIndex < 0 ? `warmup-${Math.abs(sampleIndex)}` : `sample-${sampleIndex + 1}`;
   const traceRelative = path.join("traces", artifactGroup, POCKET_CASTS.id, `${sampleName}.perfetto-trace`);
   const traceAbsolute = path.join(artifactRoot, traceRelative);
@@ -469,15 +597,26 @@ async function runPocketCastsSample(
     signal,
     60_000,
   );
+  await triggerFirstCaptureGuard(pi, serial, signal);
+  const firstCapture = await waitForFirstCaptureResult(pi, serial, signal);
   await perfetto;
   await adb(pi, serial, ["shell", "am", "force-stop", POCKET_CASTS.packageName], signal, 30_000).catch(() => undefined);
 
-  const metric = await queryStartupDuration(pi, traceAbsolute, POCKET_CASTS, signal);
+  const metric = await queryPocketCastsMetrics(
+    pi,
+    traceAbsolute,
+    POCKET_CASTS,
+    firstCapture.captureExceptionMs,
+    firstCapture.executorAfterCaptureDelayMs,
+    signal,
+  );
   return {
     durationMs: metric.durationMs,
+    firstCaptureMs: metric.firstCaptureMs,
+    executorAfterCaptureDelayMs: metric.executorAfterCaptureDelayMs,
     traceRelative,
     traceAbsolute,
-    raw: `${start.stdout ?? ""}\n${start.stderr ?? ""}\n${metric.rawOutput}`,
+    raw: `${start.stdout ?? ""}\n${start.stderr ?? ""}\n${firstCapture.raw}\n${metric.rawOutput}`,
   };
 }
 
@@ -490,8 +629,8 @@ function median(values: number[]): number {
 function toAndroidSample(sample: Awaited<ReturnType<typeof runPocketCastsSample>>) {
   return {
     durationMs: sample.durationMs,
-    firstCaptureMs: 0,
-    executorAfterCaptureDelayMs: 0,
+    firstCaptureMs: sample.firstCaptureMs,
+    executorAfterCaptureDelayMs: sample.executorAfterCaptureDelayMs,
     trace: { relativePath: sample.traceRelative, absolutePath: sample.traceAbsolute },
     rawOutput: sample.raw,
   };
@@ -554,8 +693,8 @@ export async function runPocketCastsBenchmark(
       name: POCKET_CASTS.name,
       metricName: POCKET_CASTS.metricName,
       medianDurationMs,
-      medianFirstCaptureMs: 0,
-      medianExecutorAfterCaptureDelayMs: 0,
+      medianFirstCaptureMs: median(collectedSamples.map((sample) => sample.firstCaptureMs)),
+      medianExecutorAfterCaptureDelayMs: median(collectedSamples.map((sample) => sample.executorAfterCaptureDelayMs)),
       samples: collectedSamples,
       btrace: { ok: false, durationSeconds: 0, error: "Pocket Casts scenario does not collect btrace diagnostics." },
     }];
@@ -586,8 +725,8 @@ export async function runPocketCastsBenchmark(
       name: POCKET_CASTS.name,
       metricName: POCKET_CASTS.metricName,
       medianDurationMs: median(collectedSamples.map((sample) => sample.durationMs)),
-      medianFirstCaptureMs: 0,
-      medianExecutorAfterCaptureDelayMs: 0,
+      medianFirstCaptureMs: median(collectedSamples.map((sample) => sample.firstCaptureMs)),
+      medianExecutorAfterCaptureDelayMs: median(collectedSamples.map((sample) => sample.executorAfterCaptureDelayMs)),
       samples: collectedSamples,
     }] : [];
     return {
