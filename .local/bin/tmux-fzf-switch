@@ -247,7 +247,7 @@ fi
 
 # Find the line number of the current window (marked with ▸) for preselection
 _list=$($reload_command)
-_pos=$(echo "$_list" | grep -n '▸' | head -1 | cut -d: -f1)
+_pos=$(printf '%s\n' "$_list" | awk '/▸/ {print NR; exit}')
 _pos=${_pos:-1}
 
 printf '%s' "$_list" | fzf \
