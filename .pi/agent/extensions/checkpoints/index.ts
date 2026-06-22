@@ -224,13 +224,14 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("rewind", {
-		description: "Jump to the previous labeled checkpoint (or session start) with auto-summary",
-		handler: async (_args, ctx) => {
+		description: "Jump to the previous labeled checkpoint (or session start) with auto-summary, optionally sending a follow-up message",
+		handler: async (args, ctx) => {
 			if (!ctx.hasUI) {
 				ctx.ui.notify("/rewind requires interactive mode", "error");
 				return;
 			}
 
+			const followUpMessage = args.trim();
 			const branch = ctx.sessionManager.getBranch();
 			const currentId = getCurrentCheckpointTarget(branch)?.id;
 			const previous = findPreviousLabelledEntry(ctx, branch, currentId);
@@ -257,6 +258,9 @@ export default function (pi: ExtensionAPI) {
 				const result = await ctx.navigateTree(targetId, { summarize: true });
 				if (!result.cancelled && !previous) {
 					ctx.ui.setEditorText("");
+				}
+				if (!result.cancelled && followUpMessage) {
+					pi.sendUserMessage(followUpMessage);
 				}
 			} finally {
 				setCheckpointStatus(ctx);
