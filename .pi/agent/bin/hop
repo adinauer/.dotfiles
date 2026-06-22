@@ -254,6 +254,22 @@ require_latest_numbered_path() {
   printf '%s' "$path"
 }
 
+confirm_missing_file() {
+  local topic_dir="$1"
+  local label="$2"
+  local selected
+
+  require_cmd fzf
+  selected=$(printf '%s\n' "Continue anyway" "Cancel" | fzf \
+    --layout=reverse \
+    --height=7 \
+    --header="No $label file found in $topic_dir. Continue with team review anyway?" \
+    --no-info \
+    --no-sort) || true
+
+  [[ "$selected" == "Continue anyway" ]] || die "Aborted"
+}
+
 step_status_suffix() {
   local step="$1"
   local stem=""
@@ -467,11 +483,17 @@ I need to come up with a $plan_name (place it next to research.md at $plan_path)
       ;;
 
     team-review)
-      local topic_dir research_path memo_path plan_path review_path review_name prompt
+      local topic_dir research_path memo_path plan_path review_path review_name prompt context_files memo_context plan_context
       topic_dir="$FEATURES_DIR/$TOPIC"
       research_path="$(require_latest_numbered_path "$topic_dir" research research)"
-      memo_path="$(require_latest_numbered_path "$topic_dir" memo memo)"
-      plan_path="$(require_latest_numbered_path "$topic_dir" plan plan)"
+      memo_path="$(latest_numbered_path "$topic_dir" memo)"
+      if [[ -z "$memo_path" ]]; then
+        confirm_missing_file "$topic_dir" memo
+      fi
+      plan_path="$(latest_numbered_path "$topic_dir" plan)"
+      if [[ -z "$plan_path" ]]; then
+        confirm_missing_file "$topic_dir" plan
+      fi
       review_path="$(next_numbered_path "$topic_dir" review)"
       review_name="$(basename "$review_path")"
       local review_num review_id_prefix
@@ -481,15 +503,26 @@ I need to come up with a $plan_name (place it next to research.md at $plan_path)
         review_num=1
       fi
       review_id_prefix="R${review_num}-F"
+      context_files="- $research_path"
+      if [[ -n "$memo_path" ]]; then
+        context_files+=$'\n'"- $memo_path"
+        memo_context="A team discussed the changes before implementation started (memo.md)."
+      else
+        memo_context="No team discussion memo is available for this review."
+      fi
+      if [[ -n "$plan_path" ]]; then
+        context_files+=$'\n'"- $plan_path"
+        plan_context="There is a plan that served as base (plan.md)."
+      else
+        plan_context="No implementation plan is available for this review."
+      fi
       prompt="Before you begin the actual review, ask me which PR or PR stack to review and what specifically to review, for example the full PR stack, just this PR, or the top 2 PRs on the stack. Do not start the review until I answer.
 
 Context files:
-- $research_path
-- $memo_path
-- $plan_path
+$context_files
 
 Task:
-I need review this PR / PR stack and create a $review_name file next to plan.md at $review_path. Do not overwrite an existing review file. There is a plan that served as base (plan.md). Initial research is available in research.md. A team discussed the changes before implementation started (memo.md).
+I need review this PR / PR stack and create a $review_name file at $review_path. Do not overwrite an existing review file. $plan_context Initial research is available in research.md. $memo_context
 
 Assign every finding a stable id of the form ${review_id_prefix}001, ${review_id_prefix}002, ... (zero-padded to three digits, numbered in the order they appear in the review). The id must be visible in the finding heading so it can be referenced later during fix sessions."
       cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review $prompt")
