@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 
-type MacroName = "nochange" | "nocommit" | "nopush";
+type MacroName = "nochange" | "nocommit" | "nopush" | "confirmcommit";
 
 const MACROS: Record<MacroName, string> = {
 	nochange:
@@ -8,9 +8,11 @@ const MACROS: Record<MacroName, string> = {
 	nocommit:
 		"Do not create any git commits. You may make requested changes, but stop before committing.",
 	nopush: "Do not push anything to any remote. Do not run `git push`.",
+	confirmcommit:
+		"Before creating git commits or pushing to a remote, ask for explicit confirmation so the user can inspect the changes locally first.",
 };
 
-const MACRO_TOKEN = /(^|\s)\/(nochange|nocommit|nopush)(?=\s|$)/g;
+const MACRO_TOKEN = /(^|\s)\/(nochange|nocommit|nopush|confirmcommit)(?=\s|$)/g;
 const SHELL_BOUNDARY = String.raw`(?:^|[;&|()\n]\s*)`;
 const GIT_PREFIX = String.raw`git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+))*`;
 const GIT_COMMIT = new RegExp(`${SHELL_BOUNDARY}${GIT_PREFIX}\\s+commit(?:\\s|$)`);
@@ -53,6 +55,13 @@ function bashCommand(input: unknown): string | undefined {
 	return typeof command === "string" ? command : undefined;
 }
 
+function confirmableGitActions(command: string): string[] {
+	const actions: string[] = [];
+	if (GIT_COMMIT.test(command)) actions.push("git commit");
+	if (GIT_PUSH.test(command)) actions.push("git push");
+	return actions;
+}
+
 export default function (pi: ExtensionAPI) {
 	let activeMacros = new Set<MacroName>();
 
@@ -64,7 +73,7 @@ export default function (pi: ExtensionAPI) {
 
 		const text = removeMacroTokens(event.text);
 		if (!text) {
-			ctx.ui.notify("Add /nochange, /nocommit, or /nopush to a prompt instead of sending it alone.", "warning");
+			ctx.ui.notify("Add /nochange, /nocommit, /nopush, or /confirmcommit to a prompt instead of sending it alone.", "warning");
 			return { action: "handled" };
 		}
 
@@ -76,7 +85,7 @@ export default function (pi: ExtensionAPI) {
 		};
 	});
 
-	pi.on("tool_call", async (event) => {
+	pi.on("tool_call", async (event, ctx) => {
 		if (activeMacros.size === 0) return;
 
 		if (activeMacros.has("nochange") && (event.toolName === "edit" || event.toolName === "write")) {
@@ -94,6 +103,23 @@ export default function (pi: ExtensionAPI) {
 
 		if (activeMacros.has("nocommit") && GIT_COMMIT.test(command)) {
 			return { block: true, reason: "Blocked by /nocommit: git commit is disabled for this request." };
+		}
+
+		if (activeMacros.has("confirmcommit")) {
+			const actions = confirmableGitActions(command);
+			if (actions.length > 0) {
+				if (!ctx.hasUI) {
+					return { block: true, reason: `Blocked by /confirmcommit: ${actions.join(" and ")} requires confirmation.` };
+				}
+
+				const choice = await ctx.ui.select(
+					`/confirmcommit: allow ${actions.join(" and ")}?\n\nReview changes locally, then choose Yes to run:\n\n  ${command}`,
+					["Yes", "No"]
+				);
+				if (choice !== "Yes") {
+					return { block: true, reason: `Blocked by /confirmcommit: user rejected ${actions.join(" and ")}.` };
+				}
+			}
 		}
 
 		if (activeMacros.has("nochange") && hasMutatingShellCommand(command)) {
