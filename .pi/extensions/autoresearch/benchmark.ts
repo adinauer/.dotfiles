@@ -132,7 +132,7 @@ allprojects { p ->
         classpath = ss.runtimeClasspath
         jvmArgs '-Xms512m', '-Xmx512m'
         systemProperty 'autoresearch.relay.port', p.findProperty('autoresearchRelayPort') ?: '0'
-        systemProperty 'autoresearch.samples', p.findProperty('autoresearchSamples') ?: '5'
+        systemProperty 'autoresearch.samples', p.findProperty('autoresearchSamples') ?: '30'
         systemProperty 'autoresearch.warmups', p.findProperty('autoresearchWarmups') ?: '1'
         systemProperty 'autoresearch.performance.enabled', p.findProperty('autoresearchPerformanceEnabled') ?: 'true'
       }

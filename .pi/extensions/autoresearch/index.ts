@@ -128,7 +128,7 @@ function setReadyWidget(ctx: any) {
 function helpText(): string {
   return [
     "Autoresearch commands:",
-    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init|android-pocket-casts-startup] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 30 for Android, 5 for JVM] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-first-capture-guard-tolerance 0.20] [--android-startup-mode first-run|secondary-clean] [--android-device <serial>] [--no-worker]",
+    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init|android-pocket-casts-startup] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 30] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-first-capture-guard-tolerance 0.20] [--android-startup-mode first-run|secondary-clean] [--android-device <serial>] [--no-worker]",
     "  /autoresearch start continue from latest on origin/main",
     "  /autoresearch resume [run-id-or-path]",
     "  /autoresearch status",
@@ -1006,7 +1006,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         const batchLimitFallback = inferBatchLimit(instructionText) ?? 10;
         const batchLimit = Math.max(1, Math.floor(optionNumber(draftParsed.options, "batch-limit", batchLimitFallback)));
         const androidRunner = isAndroidRunner(scenario.runnerType);
-        const samples = Math.max(1, Math.floor(optionNumber(draftParsed.options, "samples", androidRunner ? 30 : 5)));
+        const samples = Math.max(1, Math.floor(optionNumber(draftParsed.options, "samples", 30)));
         const warmups = Math.max(0, Math.floor(optionNumber(draftParsed.options, "warmups", 1)));
         const thresholdDefault = scenario.regressionTolerance ?? (androidRunner ? 0.05 : 1.00);
         const cpuWallRegressionThreshold = Math.max(0, optionNumber(draftParsed.options, "cpu-wall-regression-threshold", thresholdDefault));

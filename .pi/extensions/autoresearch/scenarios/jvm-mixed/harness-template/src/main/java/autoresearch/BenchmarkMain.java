@@ -27,7 +27,7 @@ public final class BenchmarkMain {
   }
 
   public static void main(String[] args) throws Exception {
-    int samples = Integer.parseInt(System.getProperty("autoresearch.samples", "5"));
+    int samples = Integer.parseInt(System.getProperty("autoresearch.samples", "30"));
     int warmups = Integer.parseInt(System.getProperty("autoresearch.warmups", "1"));
     int port = Integer.parseInt(System.getProperty("autoresearch.relay.port", "0"));
     boolean performanceEnabled = Boolean.parseBoolean(System.getProperty("autoresearch.performance.enabled", "true"));
