@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# pi-sessions — tmux popup listing all active Pi sessions
+# Dependencies: pi-sessions-data, pi-sessions-preview, fzf, tmux
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+tmpfile=$(mktemp)
+trap 'rm -f "$tmpfile"' EXIT
+
+POPUP_COLS=0
+_w=$(stty size 2>/dev/null | awk '{print $2}'); [[ ${_w:-0} -gt $POPUP_COLS ]] && POPUP_COLS=$_w
+_w=$(tput cols 2>/dev/null); [[ ${_w:-0} -gt $POPUP_COLS ]] && POPUP_COLS=$_w
+if [[ $POPUP_COLS -lt 80 ]]; then
+  client_width=$(tmux display-message -p '#{client_width}' 2>/dev/null || echo 160)
+  POPUP_COLS=$(( client_width * 3 / 4 ))
+fi
+
+PI_SESSIONS_CURRENT_PANE=$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)
+export PI_SESSIONS_CURRENT_PANE
+
+PI_SESSIONS_CURRENT_PANE="$PI_SESSIONS_CURRENT_PANE" \
+  COLUMNS="$POPUP_COLS" \
+  "$SCRIPT_DIR/pi-sessions-data" --quick > "$tmpfile" 2>/dev/null || true
+
+if [[ ! -s "$tmpfile" ]]; then
+  echo "No active Pi sessions found."
+  read -rsn1 -p "Press any key..."
+  exit 0
+fi
+
+count=$(tr -cd '\0' < "$tmpfile" | wc -c | tr -d ' ')
+header="  Pi Sessions (${count} active)  |  🛑 permission  ✋ needs input  🔄 working  ✅ done  |  Enter: switch  Ctrl-/: preview  Esc: cancel"
+
+# Fields: sort_epoch|status_rank|pane_id|session_file|display
+selected=$(fzf --ansi \
+  --read0 \
+  --reverse \
+  --no-sort \
+  --header="$header" \
+  --delimiter='|' \
+  --with-nth=5 \
+  --preview="$SCRIPT_DIR/pi-sessions-preview {4}" \
+  --preview-window='bottom,50%,hidden' \
+  --bind='ctrl-/:toggle-preview' \
+  --bind="load:reload(PI_SESSIONS_CURRENT_PANE='$PI_SESSIONS_CURRENT_PANE' COLUMNS='$POPUP_COLS' '$SCRIPT_DIR/pi-sessions-data')" \
+  --prompt="  " \
+  --pointer="▶" \
+  --color="header:bold,pointer:yellow" \
+  < "$tmpfile" || true)
+
+[[ -z "$selected" ]] && exit 0
+
+pane_id=$(printf '%s\n' "$selected" | head -1 | cut -d'|' -f3)
+
+session_id=$(tmux display-message -p -t "$pane_id" '#{session_id}' 2>/dev/null || true)
+window_id=$(tmux display-message -p -t "$pane_id" '#{window_id}' 2>/dev/null || true)
+
+if [[ -n "$session_id" && -n "$window_id" ]]; then
+  tmux switch-client -t "$session_id" 2>/dev/null || true
+  tmux select-window -t "$window_id" 2>/dev/null || true
+  tmux select-pane -t "$pane_id" 2>/dev/null || true
+else
+  tmux switch-client -t "$pane_id" 2>/dev/null || true
+  tmux select-pane -t "$pane_id" 2>/dev/null || true
+fi
