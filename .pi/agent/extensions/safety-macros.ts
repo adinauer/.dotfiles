@@ -12,7 +12,7 @@ const MACROS: Record<MacroName, string> = {
 		"Before creating git commits or pushing to a remote, ask for explicit confirmation so the user can inspect the changes locally first.",
 };
 
-const MACRO_TOKEN = /(^|\s)\/(nochange|nocommit|nopush|confirmcommit)(?=\s|$)/g;
+const MACRO_TOKEN = /(^|\s)[/+](nochange|nocommit|nopush|confirmcommit)(?=\s|$)/g;
 const SHELL_BOUNDARY = String.raw`(?:^|[;&|()\n]\s*)`;
 const GIT_PREFIX = String.raw`git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+))*`;
 const GIT_COMMIT = new RegExp(`${SHELL_BOUNDARY}${GIT_PREFIX}\\s+commit(?:\\s|$)`);
@@ -73,7 +73,7 @@ export default function (pi: ExtensionAPI) {
 
 		const text = removeMacroTokens(event.text);
 		if (!text) {
-			ctx.ui.notify("Add /nochange, /nocommit, /nopush, or /confirmcommit to a prompt instead of sending it alone.", "warning");
+			ctx.ui.notify("Add /nochange, /nocommit, /nopush, /confirmcommit, or their + aliases to a prompt instead of sending it alone.", "warning");
 			return { action: "handled" };
 		}
 
