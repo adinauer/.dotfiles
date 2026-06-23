@@ -379,16 +379,20 @@ def quick_main() -> int:
         capture = run(["tmux", "capture-pane", "-p", "-t", pane_id, "-S", "-100"], timeout=1)
         tail_capture = "\n".join(capture.splitlines()[-30:])
         match = SESSION_BASENAME_RE.search(tail_capture)
-        if not match:
-            return None
 
         plain = strip_ansi(capture)
-        status, icon, color, rank = quick_status(plain)
-        session_file = session_from_capture(capture)
-        if session_file:
-            mtime = session_file.stat().st_mtime if session_file.exists() else epoch_from_session_basename(match.group(0))
+        session_file = session_from_capture(tail_capture) or session_for_pane(cwd, tail_capture)
+        if not match and not session_file:
+            return None
+        tail: list[dict] = []
+        if session_file and session_file.exists():
+            _, tail = read_head_tail(session_file, head_lines=0, tail_bytes=131072)
+            mtime = session_file.stat().st_mtime
+            state = extract_last_state(tail)
+            status, icon, color, rank = status_for(session_file, capture, state, mtime)
         else:
-            mtime = epoch_from_session_basename(match.group(0))
+            mtime = epoch_from_session_basename(match.group(0)) if match else dt.datetime.now().timestamp()
+            status, icon, color, rank = quick_status(plain)
 
         project, branch = quick_footer_meta(plain, cwd)
         topic = quick_visible_text(plain) or "-- loading session details --"
@@ -464,10 +468,9 @@ def main() -> int:
         capture = run(["tmux", "capture-pane", "-p", "-t", pane_id, "-S", "-200"], timeout=2)
         tail_capture = "\n".join(capture.splitlines()[-30:])
         session_match = SESSION_BASENAME_RE.search(tail_capture)
-        if not session_match:
+        session_file = session_for_pane(cwd, tail_capture)
+        if not session_match and not session_file:
             return None
-
-        session_file = session_for_pane(cwd, capture)
 
         head: list[dict] = []
         tail: list[dict] = []
@@ -475,7 +478,7 @@ def main() -> int:
             head, tail = read_head_tail(session_file)
             mtime = session_file.stat().st_mtime
         else:
-            mtime = epoch_from_session_basename(session_match.group(0))
+            mtime = epoch_from_session_basename(session_match.group(0)) if session_match else dt.datetime.now().timestamp()
 
         entries_for_meta = head + tail
         state = extract_last_state(tail or head)
