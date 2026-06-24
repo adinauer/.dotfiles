@@ -19,6 +19,7 @@ CLI_MODE=false
 PRINT_COMMAND=false
 DRY_RUN=false
 SHOW_HELP=false
+ALLOW_MISSING_CONTEXT=false
 
 die() {
   echo "Error: $*" >&2
@@ -73,6 +74,8 @@ Options:
   --step <step>         Step name or number: research, team-discussion, plan, implement, team-review, fix
   --team <name>         SDK team to use for team-discussion
   --focus <text>        Implementation focus, for example "PR 2"
+  --allow-missing-context
+                        Continue when optional context files like memo.md or plan.md are missing
   --print-command      Print the pi command that would be executed, then exit
   --dry-run            Alias for --print-command
   -h, --help           Show this help
@@ -116,6 +119,10 @@ parse_args() {
         ;;
       --focus=*)
         FOCUS="${1#--focus=}"
+        shift
+        ;;
+      --allow-missing-context)
+        ALLOW_MISSING_CONTEXT=true
         shift
         ;;
       --print-command)
@@ -340,8 +347,11 @@ confirm_missing_file() {
   local selected
 
   if [[ "$CLI_MODE" == "true" ]]; then
-    echo "Warning: No $label file found in $topic_dir. Continuing anyway." >&2
-    return 0
+    if [[ "$ALLOW_MISSING_CONTEXT" == "true" ]]; then
+      echo "Warning: No $label file found in $topic_dir. Continuing anyway." >&2
+      return 0
+    fi
+    die "No $label file found in $topic_dir. Use --allow-missing-context to continue anyway."
   fi
 
   require_cmd fzf
