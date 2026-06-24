@@ -15,6 +15,10 @@ TOPIC=""
 STEP=""
 TEAM=""
 FOCUS=""
+CLI_MODE=false
+PRINT_COMMAND=false
+DRY_RUN=false
+SHOW_HELP=false
 
 die() {
   echo "Error: $*" >&2
@@ -56,6 +60,82 @@ canonicalize_step() {
     6|fix|fixes) echo "fix" ;;
     *) die "Unknown step: $1" ;;
   esac
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  hop
+  hop --topic <name> --step <step> [options]
+
+Options:
+  --topic <name>        Feature topic name under the features directory
+  --step <step>         Step name or number: research, team-discussion, plan, implement, team-review, fix
+  --team <name>         SDK team to use for team-discussion
+  --focus <text>        Implementation focus, for example "PR 2"
+  --print-command      Print the pi command that would be executed, then exit
+  --dry-run            Alias for --print-command
+  -h, --help           Show this help
+EOF
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --topic)
+        [[ $# -ge 2 ]] || die "--topic requires a value"
+        TOPIC="$2"
+        shift 2
+        ;;
+      --topic=*)
+        TOPIC="${1#--topic=}"
+        shift
+        ;;
+      --step)
+        [[ $# -ge 2 ]] || die "--step requires a value"
+        STEP="$(canonicalize_step "$2")"
+        shift 2
+        ;;
+      --step=*)
+        STEP="$(canonicalize_step "${1#--step=}")"
+        shift
+        ;;
+      --team)
+        [[ $# -ge 2 ]] || die "--team requires a value"
+        TEAM="$2"
+        shift 2
+        ;;
+      --team=*)
+        TEAM="${1#--team=}"
+        shift
+        ;;
+      --focus)
+        [[ $# -ge 2 ]] || die "--focus requires a value"
+        FOCUS="$2"
+        shift 2
+        ;;
+      --focus=*)
+        FOCUS="${1#--focus=}"
+        shift
+        ;;
+      --print-command)
+        PRINT_COMMAND=true
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=true
+        PRINT_COMMAND=true
+        shift
+        ;;
+      -h|--help)
+        SHOW_HELP=true
+        shift
+        ;;
+      *)
+        die "Unknown argument: $1"
+        ;;
+    esac
+  done
 }
 
 current_topic_hint() {
@@ -259,6 +339,11 @@ confirm_missing_file() {
   local label="$2"
   local selected
 
+  if [[ "$CLI_MODE" == "true" ]]; then
+    echo "Warning: No $label file found in $topic_dir. Continuing anyway." >&2
+    return 0
+  fi
+
   require_cmd fzf
   selected=$(printf '%s\n' "Continue anyway" "Cancel" | fzf \
     --layout=reverse \
@@ -357,6 +442,7 @@ select_team() {
 select_pr_from_plan() {
   local plan_path="$1"
   [[ -f "$plan_path" ]] || return 0
+  [[ "$CLI_MODE" == "true" ]] && return 0
 
   local prs=()
   while IFS= read -r line; do
@@ -396,6 +482,11 @@ select_review_file() {
       return 0
       ;;
   esac
+
+  if [[ "$CLI_MODE" == "true" ]]; then
+    printf '%s' "${review_files[0]}"
+    return 0
+  fi
 
   require_cmd fzf
   selected=$(printf '%s\n' "${review_files[@]}" | while IFS= read -r file; do basename "$file"; done | fzf \
@@ -444,7 +535,14 @@ I need to come up with a $research_name (place it next to brief.md at $research_
       topic_dir="$FEATURES_DIR/$TOPIC"
       brief_path="$(require_latest_numbered_path "$topic_dir" brief brief)"
       memo_path="$(next_numbered_path "$topic_dir" memo)"
-      [[ -n "$TEAM" ]] || TEAM="$(select_team)"
+      if [[ -z "$TEAM" ]]; then
+        if [[ "$CLI_MODE" == "true" ]]; then
+          TEAM="$(get_default_team)"
+          [[ -n "$TEAM" ]] || die "--team is required because no default team is configured"
+        else
+          TEAM="$(select_team)"
+        fi
+      fi
       env_args+=("$TEAM_ENV_VAR=$TEAM" "$MEMO_TARGET_ENV_VAR=$memo_path")
       cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-begin $brief_path")
       ;;
@@ -546,17 +644,41 @@ Assign every finding a stable id of the form ${review_id_prefix}001, ${review_id
       ;;
   esac
 
+  if [[ "$PRINT_COMMAND" == "true" ]]; then
+    printf 'env'
+    local arg
+    for arg in "${env_args[@]}" "${cmd[@]}"; do
+      printf ' %q' "$arg"
+    done
+    printf '\n'
+    return 0
+  fi
+
   exec env "${env_args[@]}" "${cmd[@]}"
 }
 
-[[ $# -eq 0 ]] || die "hop is interactive-only for now. Run it without arguments."
+if [[ $# -gt 0 ]]; then
+  CLI_MODE=true
+  parse_args "$@"
+fi
+
+if [[ "$SHOW_HELP" == "true" ]]; then
+  usage
+  exit 0
+fi
 
 load_hop_config
 apply_env_overrides
 
 require_cmd "$PI_BIN"
 
-TOPIC="$(select_topic)"
-STEP="$(select_step)"
+if [[ "$CLI_MODE" == "true" ]]; then
+  [[ -n "$TOPIC" ]] || die "--topic is required in non-interactive mode"
+  [[ -n "$STEP" ]] || die "--step is required in non-interactive mode"
+  [[ -d "$FEATURES_DIR/$TOPIC" ]] || die "Topic directory not found: $FEATURES_DIR/$TOPIC"
+else
+  TOPIC="$(select_topic)"
+  STEP="$(select_step)"
+fi
 
 run_session
