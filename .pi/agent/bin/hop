@@ -15,6 +15,9 @@ TOPIC=""
 STEP=""
 TEAM=""
 FOCUS=""
+REVIEW_TARGET=""
+REVIEW_FILE=""
+REVIEW_ID_PREFIX=""
 CLI_MODE=false
 PRINT_COMMAND=false
 DRY_RUN=false
@@ -74,6 +77,11 @@ Options:
   --step <step>         Step name or number: research, team-discussion, plan, implement, team-review, fix
   --team <name>         SDK team to use for team-discussion
   --focus <text>        Implementation focus, for example "PR 2"
+  --review-target <text>
+                        Team-review target/instructions; skips asking which PR to review
+  --review-file <path>  Team-review output file (absolute or relative to topic dir)
+  --review-id-prefix <prefix>
+                        Stable finding id prefix for team-review, e.g. R5603-F
   --allow-missing-context
                         Continue when optional context files like memo.md or plan.md are missing
   --print-command      Print the pi command that would be executed, then exit
@@ -119,6 +127,33 @@ parse_args() {
         ;;
       --focus=*)
         FOCUS="${1#--focus=}"
+        shift
+        ;;
+      --review-target)
+        [[ $# -ge 2 ]] || die "--review-target requires a value"
+        REVIEW_TARGET="$2"
+        shift 2
+        ;;
+      --review-target=*)
+        REVIEW_TARGET="${1#--review-target=}"
+        shift
+        ;;
+      --review-file)
+        [[ $# -ge 2 ]] || die "--review-file requires a value"
+        REVIEW_FILE="$2"
+        shift 2
+        ;;
+      --review-file=*)
+        REVIEW_FILE="${1#--review-file=}"
+        shift
+        ;;
+      --review-id-prefix)
+        [[ $# -ge 2 ]] || die "--review-id-prefix requires a value"
+        REVIEW_ID_PREFIX="$2"
+        shift 2
+        ;;
+      --review-id-prefix=*)
+        REVIEW_ID_PREFIX="${1#--review-id-prefix=}"
         shift
         ;;
       --allow-missing-context)
@@ -481,7 +516,7 @@ select_review_file() {
 
   while IFS= read -r file; do
     review_files+=("$file")
-  done < <(find "$topic_dir" -maxdepth 1 -type f \( -name 'review.md' -o -name 'review[0-9]*.md' \) | sort -rV)
+  done < <(find "$topic_dir" -maxdepth 1 -type f -name 'review*.md' | sort -rV)
 
   case "${#review_files[@]}" in
     0)
@@ -591,7 +626,7 @@ I need to come up with a $plan_name (place it next to research.md at $plan_path)
       ;;
 
     team-review)
-      local topic_dir research_path memo_path plan_path review_path review_name prompt context_files memo_context plan_context
+      local topic_dir research_path memo_path plan_path review_path review_name prompt context_files memo_context plan_context review_intro review_task
       topic_dir="$FEATURES_DIR/$TOPIC"
       research_path="$(require_latest_numbered_path "$topic_dir" research research)"
       memo_path="$(latest_numbered_path "$topic_dir" memo)"
@@ -602,15 +637,26 @@ I need to come up with a $plan_name (place it next to research.md at $plan_path)
       if [[ -z "$plan_path" ]]; then
         confirm_missing_file "$topic_dir" plan
       fi
-      review_path="$(next_numbered_path "$topic_dir" review)"
+      if [[ -n "$REVIEW_FILE" ]]; then
+        if [[ "$REVIEW_FILE" = /* ]]; then
+          review_path="$REVIEW_FILE"
+        else
+          review_path="$topic_dir/$REVIEW_FILE"
+        fi
+        [[ ! -e "$review_path" ]] || die "Review file already exists: $review_path"
+      else
+        review_path="$(next_numbered_path "$topic_dir" review)"
+      fi
       review_name="$(basename "$review_path")"
       local review_num review_id_prefix
-      if [[ "$review_name" =~ ^review([0-9]+)\.md$ ]]; then
+      if [[ -n "$REVIEW_ID_PREFIX" ]]; then
+        review_id_prefix="$REVIEW_ID_PREFIX"
+      elif [[ "$review_name" =~ ^review([0-9]+)\.md$ ]]; then
         review_num="${BASH_REMATCH[1]}"
+        review_id_prefix="R${review_num}-F"
       else
-        review_num=1
+        review_id_prefix="R1-F"
       fi
-      review_id_prefix="R${review_num}-F"
       context_files="- $research_path"
       if [[ -n "$memo_path" ]]; then
         context_files+=$'\n'"- $memo_path"
@@ -624,15 +670,23 @@ I need to come up with a $plan_name (place it next to research.md at $plan_path)
       else
         plan_context="No implementation plan is available for this review."
       fi
-      prompt="Before you begin the actual review, ask me which PR or PR stack to review and what specifically to review, for example the full PR stack, just this PR, or the top 2 PRs on the stack. Do not start the review until I answer.
+      if [[ -n "$REVIEW_TARGET" ]]; then
+        review_intro="Review target:\n$REVIEW_TARGET\n\nDo not ask which PR or PR stack to review. Start the review for this target immediately."
+        review_task="I need review this target and create a $review_name file at $review_path. Do not overwrite an existing review file."
+      else
+        review_intro="Before you begin the actual review, ask me which PR or PR stack to review and what specifically to review, for example the full PR stack, just this PR, or the top 2 PRs on the stack. Do not start the review until I answer."
+        review_task="I need review this PR / PR stack and create a $review_name file at $review_path. Do not overwrite an existing review file."
+      fi
+      prompt="$review_intro
 
 Context files:
 $context_files
 
 Task:
-I need review this PR / PR stack and create a $review_name file at $review_path. Do not overwrite an existing review file. $plan_context Initial research is available in research.md. $memo_context
+$review_task $plan_context Initial research is available in research.md. $memo_context
 
 Assign every finding a stable id of the form ${review_id_prefix}001, ${review_id_prefix}002, ... (zero-padded to three digits, numbered in the order they appear in the review). The id must be visible in the finding heading so it can be referenced later during fix sessions."
+      env_args+=("$MEMO_TARGET_ENV_VAR=$review_path")
       cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review $prompt")
       ;;
 

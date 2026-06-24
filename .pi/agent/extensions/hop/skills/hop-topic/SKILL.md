@@ -13,7 +13,9 @@ The global `hop` extension provides `/topic` and `/hop` commands in pi for selec
 - `/topic current` — select the topic inferred from the tmux window name.
 - `/topic status` — show the currently selected topic.
 - `/topic clear` — clear the selected topic.
-- `/topic list` — show available topics.
+- `/topic list` — fuzzy-search and select a feature topic using pi UI.
+- `/topic list --plain` — print available topics as a static list.
+- `/topic select` — alias for the fuzzy-search topic selector.
 - `/topic command <step> [--allow-missing-context]` — dry-run hop and copy the exact command into the editor.
 - `/topic review [--allow-missing-context]` — prepare and, after confirmation, launch a hop team-review session in a new tmux window when possible.
 - `/topic plan`, `/topic implement`, `/topic fix` — same pattern for other hop steps.

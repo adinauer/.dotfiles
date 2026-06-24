@@ -1864,6 +1864,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
 
       const sessionId = randomUUID();
       const reportPath = path.join(memosDir, `${datePrefix()}-pr-review-${prNumber}-${Math.random().toString(36).slice(2, 8)}-report.md`);
+      const memoCopyPath = process.env[MEMO_COPY_TARGET_ENV_VAR]?.trim() || undefined;
 
       const runtime: Record<string, AgentRuntime> = {};
       for (const m of allParticipantConfigs(team)) runtime[m.id] = { cost: 0, outgoing: 0, status: m.id === team.leader.id ? "thinking" : "idle" };
@@ -1877,6 +1878,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         briefPath: "",
         briefContent: "",
         memoPath: reportPath,
+        memoCopyPath,
         runDir,
         conversationLog,
         toolLog,
@@ -1969,6 +1971,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         `Session ID: ${sessionId}`,
         `PR: ${prInput}`,
         `Report path: ${reportPath}`,
+        ...(memoCopyPath ? [`Additional report copy path: ${memoCopyPath}`] : []),
         `Findings directory: ${findingsDir}`,
         `Run directory: ${runDir}`,
         `Bus log: ${busLog}`,

@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
+import { Container, Input, Key, matchesKey, Text, truncateToWidth } from "@mariozechner/pi-tui";
 
 type HopStep = "research" | "team-discussion" | "plan" | "implement" | "team-review" | "fix";
 
@@ -176,6 +177,28 @@ function restoreTopic(ctx: ExtensionContext): void {
 	ctx.ui.setStatus("hop", selectedTopic ? `hop: ${selectedTopic.topic}` : undefined);
 }
 
+function fuzzyScore(value: string, query: string): number | undefined {
+	const normalizedValue = value.toLowerCase();
+	const tokens = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) return 0;
+
+	let total = 0;
+	for (const token of tokens) {
+		let searchFrom = 0;
+		let first = -1;
+		let last = -1;
+		for (const char of token) {
+			const index = normalizedValue.indexOf(char, searchFrom);
+			if (index < 0) return undefined;
+			if (first < 0) first = index;
+			last = index;
+			searchFrom = index + 1;
+		}
+		total += first + (last - first) + (normalizedValue.includes(token) ? -20 : 0);
+	}
+	return total;
+}
+
 async function selectTopic(pi: ExtensionAPI, ctx: ExtensionCommandContext | ExtensionContext, source: SelectedTopic["source"] = "select"): Promise<SelectedTopic | undefined> {
 	if (!ctx.hasUI) throw new Error("Topic selection requires interactive pi UI.");
 	const cfg = await loadConfig();
@@ -184,7 +207,85 @@ async function selectTopic(pi: ExtensionAPI, ctx: ExtensionCommandContext | Exte
 
 	const hint = await currentTopicHint(pi);
 	const ordered = hint && topics.includes(hint) ? [hint, ...topics.filter((topic) => topic !== hint)] : topics;
-	const selected = await ctx.ui.select("Hop topic:", ordered);
+
+	const selected = await ctx.ui.custom<string | null>((tui, theme, _keybindings, done) => {
+		const input = new Input();
+		let selectedIndex = 0;
+		let lastQuery = "";
+		let cachedFiltered: string[] = ordered;
+
+		function filteredTopics(): string[] {
+			const query = input.getValue();
+			if (query !== lastQuery) {
+				lastQuery = query;
+				selectedIndex = 0;
+				cachedFiltered = ordered
+					.map((topic, index) => ({ topic, index, score: fuzzyScore(topic, query) }))
+					.filter((item): item is { topic: string; index: number; score: number } => item.score !== undefined)
+					.sort((a, b) => a.score - b.score || a.index - b.index)
+					.map((item) => item.topic);
+			}
+			return cachedFiltered;
+		}
+
+		return {
+			render(width: number) {
+				const filtered = filteredTopics();
+				const lines = [
+					theme.fg("accent", theme.bold("Hop topic")),
+					theme.fg("dim", `${topics.length} topics • type to fuzzy search • enter select • esc cancel`),
+					`Search: ${input.render(Math.max(10, width - 8))[0] ?? ""}`,
+				];
+
+				if (filtered.length === 0) {
+					lines.push(theme.fg("warning", "  No matching topics"));
+					return lines;
+				}
+
+				const visible = Math.min(filtered.length, 15);
+				const start = Math.max(0, Math.min(selectedIndex - Math.floor(visible / 2), filtered.length - visible));
+				const end = Math.min(start + visible, filtered.length);
+				for (let i = start; i < end; i++) {
+					const topic = filtered[i]!;
+					const prefix = i === selectedIndex ? "→ " : "  ";
+					const line = `${prefix}${truncateToWidth(topic, Math.max(10, width - 2), "")}`;
+					lines.push(i === selectedIndex ? theme.fg("accent", line) : line);
+				}
+				if (start > 0 || end < filtered.length) {
+					lines.push(theme.fg("dim", `  (${selectedIndex + 1}/${filtered.length})`));
+				}
+				return lines;
+			},
+			invalidate() {},
+			handleInput(data: string) {
+				const filtered = filteredTopics();
+				if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+					done(null);
+					return;
+				}
+				if (matchesKey(data, Key.enter)) {
+					const selected = filtered[selectedIndex];
+					if (selected) done(selected);
+					return;
+				}
+				if (matchesKey(data, Key.up)) {
+					selectedIndex = selectedIndex === 0 ? Math.max(0, filtered.length - 1) : selectedIndex - 1;
+					tui.requestRender();
+					return;
+				}
+				if (matchesKey(data, Key.down)) {
+					selectedIndex = selectedIndex >= filtered.length - 1 ? 0 : selectedIndex + 1;
+					tui.requestRender();
+					return;
+				}
+
+				input.handleInput(data);
+				filteredTopics();
+				tui.requestRender();
+			},
+		};
+	});
+
 	if (!selected) return undefined;
 	return resolveTopic(selected, source);
 }
@@ -269,7 +370,7 @@ async function runTopicCommand(pi: ExtensionAPI, args: string, ctx: ExtensionCom
 	const tail = rest.join(" ");
 
 	if (command === "help") {
-		showCommand(pi, ctx, "Usage: /topic [status|clear|current|list|command <step>|review|plan|implement|fix]");
+		showCommand(pi, ctx, "Usage: /topic [status|clear|current|list [--plain]|select|command <step>|review|plan|implement|fix]");
 		return;
 	}
 
@@ -295,10 +396,18 @@ async function runTopicCommand(pi: ExtensionAPI, args: string, ctx: ExtensionCom
 		return;
 	}
 
-	if (command === "list") {
+	if (command === "list" && tail.trim() === "--plain") {
 		const cfg = await loadConfig();
 		const topics = await listTopics(cfg.featuresDir);
 		pi.sendMessage({ customType: "hop", content: topics.map((topic) => `- ${topic}`).join("\n") || "No topics found.", display: true, details: { topics } });
+		return;
+	}
+
+	if (command === "list" || command === "select") {
+		const topic = await selectTopic(pi, ctx);
+		if (!topic) return;
+		storeTopic(pi, ctx, topic);
+		ctx.ui.notify(`Selected hop topic: ${topicLabel(topic)}`, "success");
 		return;
 	}
 
