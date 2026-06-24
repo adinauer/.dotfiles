@@ -17,7 +17,9 @@ The global `hop` extension provides `/topic` and `/hop` commands in pi for selec
 - `/topic list --plain` — print available topics as a static list.
 - `/topic select` — alias for the fuzzy-search topic selector.
 - `/topic command <step> [--allow-missing-context]` — dry-run hop and copy the exact command into the editor.
+- `/topic command team-review --no-topic --review-target <pr-or-url>` — dry-run an ad-hoc PR review without topic context.
 - `/topic review [--allow-missing-context]` — prepare and, after confirmation, launch a hop team-review session in a new tmux window when possible.
+- `/topic review --no-topic --review-target <pr-or-url>` — launch an ad-hoc PR review without topic context.
 - `/topic plan`, `/topic implement`, `/topic fix` — same pattern for other hop steps.
 
 `/hop` is an alias for `/topic`.
@@ -33,6 +35,7 @@ Common actions:
 - `hop_topic({"action":"set","topic":"..."})`
 - `hop_topic({"action":"current"})`
 - `hop_topic({"action":"command","step":"team-review","allowMissingContext":false})`
+- `hop_topic({"action":"command","step":"team-review","noTopic":true,"reviewTarget":"https://github.com/getsentry/sentry-java/pull/123"})`
 
 Do not silently launch expensive workflows. Prefer `action=command` first, show the command, and ask the user before launching team review.
 
@@ -43,7 +46,10 @@ The extension delegates command construction to the `hop` CLI. Useful direct com
 ```bash
 hop --topic "<topic>" --step team-review --dry-run
 hop --topic "<topic>" --step team-review --dry-run --allow-missing-context
+hop --no-topic --step team-review --review-target "https://github.com/getsentry/sentry-java/pull/123" --dry-run
 ```
+
+Use `--no-topic` for ad-hoc PR reviews without feature topic files. It is only supported for `team-review` and requires `--review-target`.
 
 Missing optional context files such as `memo.md` or `plan.md` fail in non-interactive mode unless `--allow-missing-context` is explicitly passed.
 

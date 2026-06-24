@@ -290,12 +290,28 @@ async function selectTopic(pi: ExtensionAPI, ctx: ExtensionCommandContext | Exte
 	return resolveTopic(selected, source);
 }
 
-function parseStepArgs(args: string): { step?: HopStep; allowMissingContext: boolean; yes: boolean } {
+type ParsedStepArgs = {
+	step?: HopStep;
+	allowMissingContext: boolean;
+	yes: boolean;
+	noTopic: boolean;
+	reviewTarget?: string;
+	reviewFile?: string;
+	reviewIdPrefix?: string;
+};
+
+function parseStepArgs(args: string): ParsedStepArgs {
 	const parts = args.split(/\s+/).filter(Boolean);
 	let step: HopStep | undefined;
 	let allowMissingContext = false;
 	let yes = false;
-	for (const part of parts) {
+	let noTopic = false;
+	let reviewTarget: string | undefined;
+	let reviewFile: string | undefined;
+	let reviewIdPrefix: string | undefined;
+
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i]!;
 		if (part === "--allow-missing-context") {
 			allowMissingContext = true;
 			continue;
@@ -304,15 +320,46 @@ function parseStepArgs(args: string): { step?: HopStep; allowMissingContext: boo
 			yes = true;
 			continue;
 		}
+		if (part === "--no-topic") {
+			noTopic = true;
+			continue;
+		}
+		if (part === "--review-target") {
+			reviewTarget = parts[++i];
+			continue;
+		}
+		if (part.startsWith("--review-target=")) {
+			reviewTarget = part.slice("--review-target=".length);
+			continue;
+		}
+		if (part === "--review-file") {
+			reviewFile = parts[++i];
+			continue;
+		}
+		if (part.startsWith("--review-file=")) {
+			reviewFile = part.slice("--review-file=".length);
+			continue;
+		}
+		if (part === "--review-id-prefix") {
+			reviewIdPrefix = parts[++i];
+			continue;
+		}
+		if (part.startsWith("--review-id-prefix=")) {
+			reviewIdPrefix = part.slice("--review-id-prefix=".length);
+			continue;
+		}
 		if (!step) step = canonicalizeStep(part);
 	}
-	return { step, allowMissingContext, yes };
+	return { step, allowMissingContext, yes, noTopic, reviewTarget, reviewFile, reviewIdPrefix };
 }
 
-async function buildHopCommand(topic: string, step: HopStep, allowMissingContext: boolean): Promise<string> {
+async function buildHopCommand(topic: string | undefined, step: HopStep, options: Pick<ParsedStepArgs, "allowMissingContext" | "noTopic" | "reviewTarget" | "reviewFile" | "reviewIdPrefix">): Promise<string> {
 	const cfg = await loadConfig();
-	const args = ["--topic", topic, "--step", step, "--dry-run"];
-	if (allowMissingContext) args.push("--allow-missing-context");
+	const args = options.noTopic ? ["--no-topic", "--step", step, "--dry-run"] : ["--topic", topic || "", "--step", step, "--dry-run"];
+	if (options.allowMissingContext) args.push("--allow-missing-context");
+	if (options.reviewTarget) args.push("--review-target", options.reviewTarget);
+	if (options.reviewFile) args.push("--review-file", options.reviewFile);
+	if (options.reviewIdPrefix) args.push("--review-id-prefix", options.reviewIdPrefix);
 	const result = await runHop(cfg.hopBin, args);
 	if (result.code !== 0) {
 		throw new Error((result.stderr || result.stdout || `hop exited ${result.code}`).trim());
@@ -333,14 +380,15 @@ async function runHop(hopBin: string, args: string[]): Promise<{ code: number; s
 	});
 }
 
-async function commandForSelectedTopic(step: HopStep, allowMissingContext: boolean): Promise<string> {
+async function commandForSelectedTopic(step: HopStep, options: Pick<ParsedStepArgs, "allowMissingContext" | "noTopic" | "reviewTarget" | "reviewFile" | "reviewIdPrefix">): Promise<string> {
+	if (options.noTopic) return buildHopCommand(undefined, step, options);
 	if (!selectedTopic) throw new Error("No hop topic selected. Run /topic first.");
-	return buildHopCommand(selectedTopic.topic, step, allowMissingContext);
+	return buildHopCommand(selectedTopic.topic, step, options);
 }
 
-async function launchInTmux(pi: ExtensionAPI, ctx: ExtensionCommandContext, command: string): Promise<boolean> {
+async function launchInTmux(pi: ExtensionAPI, ctx: ExtensionCommandContext, command: string, noTopic = false): Promise<boolean> {
 	if (!process.env.TMUX) return false;
-	const title = selectedTopic ? `hop: ${selectedTopic.topic}`.slice(0, 60) : "hop";
+	const title = noTopic ? "hop: no-topic" : selectedTopic ? `hop: ${selectedTopic.topic}`.slice(0, 60) : "hop";
 	const result = await pi.exec("tmux", ["new-window", "-c", ctx.cwd, "-n", title, command], { timeout: 3000 });
 	return result.code === 0;
 }
@@ -370,7 +418,7 @@ async function runTopicCommand(pi: ExtensionAPI, args: string, ctx: ExtensionCom
 	const tail = rest.join(" ");
 
 	if (command === "help") {
-		showCommand(pi, ctx, "Usage: /topic [status|clear|current|list [--plain]|select|command <step>|review|plan|implement|fix]");
+		showCommand(pi, ctx, "Usage: /topic [status|clear|current|list [--plain]|select|command <step>|review|plan|implement|fix]\nAd-hoc review: /topic review --no-topic --review-target <pr-or-url>");
 		return;
 	}
 
@@ -412,9 +460,9 @@ async function runTopicCommand(pi: ExtensionAPI, args: string, ctx: ExtensionCom
 	}
 
 	if (command === "command") {
-		const { step, allowMissingContext } = parseStepArgs(tail);
-		if (!step) throw new Error("Usage: /topic command <step> [--allow-missing-context]");
-		const hopCommand = await commandForSelectedTopic(step, allowMissingContext);
+		const options = parseStepArgs(tail);
+		if (!options.step) throw new Error("Usage: /topic command <step> [--allow-missing-context] [--no-topic --review-target <pr-or-url>]");
+		const hopCommand = await commandForSelectedTopic(options.step, options);
 		showCommand(pi, ctx, hopCommand);
 		return;
 	}
@@ -422,23 +470,24 @@ async function runTopicCommand(pi: ExtensionAPI, args: string, ctx: ExtensionCom
 	const parsedStep = canonicalizeStep(command);
 	if (!parsedStep) throw new Error(`Unknown /topic command: ${command}`);
 
-	if (!selectedTopic) {
+	const options = parseStepArgs(tail);
+	if (!options.noTopic && !selectedTopic) {
 		const topic = await selectTopic(pi, ctx);
 		if (!topic) return;
 		storeTopic(pi, ctx, topic);
 	}
 
-	const { allowMissingContext, yes } = parseStepArgs(tail);
-	const hopCommand = await commandForSelectedTopic(parsedStep, allowMissingContext);
-	if (!yes) {
-		const ok = await ctx.ui.confirm("Launch hop session?", `${parsedStep} for ${selectedTopic!.topic}\n\nThis opens a new tmux window when possible.`);
+	const hopCommand = await commandForSelectedTopic(parsedStep, options);
+	if (!options.yes) {
+		const target = options.noTopic ? `${parsedStep} without topic` : `${parsedStep} for ${selectedTopic!.topic}`;
+		const ok = await ctx.ui.confirm("Launch hop session?", `${target}\n\nThis opens a new tmux window when possible.`);
 		if (!ok) {
 			showCommand(pi, ctx, hopCommand);
 			return;
 		}
 	}
 
-	if (await launchInTmux(pi, ctx, hopCommand)) {
+	if (await launchInTmux(pi, ctx, hopCommand, options.noTopic)) {
 		ctx.ui.notify(`Launched hop ${parsedStep} in a new tmux window.`, "success");
 		return;
 	}
@@ -476,17 +525,22 @@ export default function hop(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "hop_topic",
 		label: "Hop Topic",
-		description: "Inspect or prepare commands for the selected hop feature topic. Do not launch sessions with this tool; use it to select/status/list/build commands.",
+		description: "Inspect or prepare hop commands. Do not launch sessions with this tool; use it to select/status/list/build commands.",
 		promptSnippet: "Inspect or prepare commands for hop feature topics",
 		promptGuidelines: [
 			"Use hop_topic when the user asks about the current hop topic, available topics, or how to launch hop steps.",
 			"Use hop_topic action=command to dry-run hop steps before asking the user to launch them.",
+			"Use noTopic=true with reviewTarget for ad-hoc PR reviews without topic files.",
 		],
 		parameters: Type.Object({
 			action: Type.String({ description: "status, list, set, current, select, or command" }),
 			topic: Type.Optional(Type.String({ description: "Topic name for action=set or command" })),
 			step: Type.Optional(Type.String({ description: "Hop step for action=command" })),
 			allowMissingContext: Type.Optional(Type.Boolean({ description: "Pass --allow-missing-context to hop dry-run" })),
+			noTopic: Type.Optional(Type.Boolean({ description: "Pass --no-topic to hop dry-run; only for team-review" })),
+			reviewTarget: Type.Optional(Type.String({ description: "Pass --review-target to hop dry-run" })),
+			reviewFile: Type.Optional(Type.String({ description: "Pass --review-file to hop dry-run" })),
+			reviewIdPrefix: Type.Optional(Type.String({ description: "Pass --review-id-prefix to hop dry-run" })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const action = String(params.action || "status");
@@ -520,10 +574,17 @@ export default function hop(pi: ExtensionAPI) {
 			if (action === "command") {
 				const step = canonicalizeStep(String(params.step || ""));
 				if (!step) throw new Error("Valid step is required for action=command");
-				const topic = params.topic ? await resolveTopic(params.topic, "tool") : selectedTopic;
-				if (!topic) throw new Error("No hop topic selected and no topic parameter provided.");
-				const command = await buildHopCommand(topic.topic, step, !!params.allowMissingContext);
-				return { content: [{ type: "text", text: command }], details: { command, topic, step } };
+				const noTopic = !!params.noTopic;
+				const topic = noTopic ? undefined : params.topic ? await resolveTopic(params.topic, "tool") : selectedTopic;
+				if (!noTopic && !topic) throw new Error("No hop topic selected and no topic parameter provided.");
+				const command = await buildHopCommand(topic?.topic, step, {
+					allowMissingContext: !!params.allowMissingContext,
+					noTopic,
+					reviewTarget: params.reviewTarget as string | undefined,
+					reviewFile: params.reviewFile as string | undefined,
+					reviewIdPrefix: params.reviewIdPrefix as string | undefined,
+				});
+				return { content: [{ type: "text", text: command }], details: { command, topic, step, noTopic } };
 			}
 			throw new Error(`Unknown action: ${action}`);
 		},

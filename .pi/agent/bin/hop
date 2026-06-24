@@ -18,6 +18,7 @@ FOCUS=""
 REVIEW_TARGET=""
 REVIEW_FILE=""
 REVIEW_ID_PREFIX=""
+NO_TOPIC=false
 CLI_MODE=false
 PRINT_COMMAND=false
 DRY_RUN=false
@@ -71,15 +72,17 @@ usage() {
 Usage:
   hop
   hop --topic <name> --step <step> [options]
+  hop --no-topic --step team-review --review-target <pr-or-url> [options]
 
 Options:
   --topic <name>        Feature topic name under the features directory
+  --no-topic            Run without feature topic context; only supported for team-review
   --step <step>         Step name or number: research, team-discussion, plan, implement, team-review, fix
   --team <name>         SDK team to use for team-discussion
   --focus <text>        Implementation focus, for example "PR 2"
   --review-target <text>
                         Team-review target/instructions; skips asking which PR to review
-  --review-file <path>  Team-review output file (absolute or relative to topic dir)
+  --review-file <path>  Team-review output file (absolute, relative to topic dir, or cwd with --no-topic)
   --review-id-prefix <prefix>
                         Stable finding id prefix for team-review, e.g. R5603-F
   --allow-missing-context
@@ -100,6 +103,10 @@ parse_args() {
         ;;
       --topic=*)
         TOPIC="${1#--topic=}"
+        shift
+        ;;
+      --no-topic)
+        NO_TOPIC=true
         shift
         ;;
       --step)
@@ -626,58 +633,76 @@ I need to come up with a $plan_name (place it next to research.md at $plan_path)
       ;;
 
     team-review)
-      local topic_dir research_path memo_path plan_path review_path review_name prompt context_files memo_context plan_context review_intro review_task
-      topic_dir="$FEATURES_DIR/$TOPIC"
-      research_path="$(require_latest_numbered_path "$topic_dir" research research)"
-      memo_path="$(latest_numbered_path "$topic_dir" memo)"
-      if [[ -z "$memo_path" ]]; then
-        confirm_missing_file "$topic_dir" memo
-      fi
-      plan_path="$(latest_numbered_path "$topic_dir" plan)"
-      if [[ -z "$plan_path" ]]; then
-        confirm_missing_file "$topic_dir" plan
-      fi
-      if [[ -n "$REVIEW_FILE" ]]; then
-        if [[ "$REVIEW_FILE" = /* ]]; then
-          review_path="$REVIEW_FILE"
-        else
-          review_path="$topic_dir/$REVIEW_FILE"
+      local review_path review_prompt
+      if [[ "$NO_TOPIC" == "true" ]]; then
+        [[ -n "$REVIEW_TARGET" ]] || die "--review-target is required with --no-topic"
+        review_prompt="$REVIEW_TARGET"
+        if [[ -n "$REVIEW_FILE" ]]; then
+          if [[ "$REVIEW_FILE" = /* ]]; then
+            review_path="$REVIEW_FILE"
+          else
+            review_path="$(pwd -P)/$REVIEW_FILE"
+          fi
+          [[ ! -e "$review_path" ]] || die "Review file already exists: $review_path"
+          env_args+=("$MEMO_TARGET_ENV_VAR=$review_path")
         fi
-        [[ ! -e "$review_path" ]] || die "Review file already exists: $review_path"
+        if [[ -n "$REVIEW_ID_PREFIX" ]]; then
+          review_prompt+=$'\n\n'"Assign every finding a stable id of the form ${REVIEW_ID_PREFIX}001, ${REVIEW_ID_PREFIX}002, ... (zero-padded to three digits, numbered in the order they appear in the review). The id must be visible in the finding heading so it can be referenced later during fix sessions."
+        fi
+        cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review $review_prompt")
       else
-        review_path="$(next_numbered_path "$topic_dir" review)"
-      fi
-      review_name="$(basename "$review_path")"
-      local review_num review_id_prefix
-      if [[ -n "$REVIEW_ID_PREFIX" ]]; then
-        review_id_prefix="$REVIEW_ID_PREFIX"
-      elif [[ "$review_name" =~ ^review([0-9]+)\.md$ ]]; then
-        review_num="${BASH_REMATCH[1]}"
-        review_id_prefix="R${review_num}-F"
-      else
-        review_id_prefix="R1-F"
-      fi
-      context_files="- $research_path"
-      if [[ -n "$memo_path" ]]; then
-        context_files+=$'\n'"- $memo_path"
-        memo_context="A team discussed the changes before implementation started (memo.md)."
-      else
-        memo_context="No team discussion memo is available for this review."
-      fi
-      if [[ -n "$plan_path" ]]; then
-        context_files+=$'\n'"- $plan_path"
-        plan_context="There is a plan that served as base (plan.md)."
-      else
-        plan_context="No implementation plan is available for this review."
-      fi
-      if [[ -n "$REVIEW_TARGET" ]]; then
-        review_intro="Review target:\n$REVIEW_TARGET\n\nDo not ask which PR or PR stack to review. Start the review for this target immediately."
-        review_task="I need review this target and create a $review_name file at $review_path. Do not overwrite an existing review file."
-      else
-        review_intro="Before you begin the actual review, ask me which PR or PR stack to review and what specifically to review, for example the full PR stack, just this PR, or the top 2 PRs on the stack. Do not start the review until I answer."
-        review_task="I need review this PR / PR stack and create a $review_name file at $review_path. Do not overwrite an existing review file."
-      fi
-      prompt="$review_intro
+        local topic_dir research_path memo_path plan_path review_name prompt context_files memo_context plan_context review_intro review_task
+        topic_dir="$FEATURES_DIR/$TOPIC"
+        research_path="$(require_latest_numbered_path "$topic_dir" research research)"
+        memo_path="$(latest_numbered_path "$topic_dir" memo)"
+        if [[ -z "$memo_path" ]]; then
+          confirm_missing_file "$topic_dir" memo
+        fi
+        plan_path="$(latest_numbered_path "$topic_dir" plan)"
+        if [[ -z "$plan_path" ]]; then
+          confirm_missing_file "$topic_dir" plan
+        fi
+        if [[ -n "$REVIEW_FILE" ]]; then
+          if [[ "$REVIEW_FILE" = /* ]]; then
+            review_path="$REVIEW_FILE"
+          else
+            review_path="$topic_dir/$REVIEW_FILE"
+          fi
+          [[ ! -e "$review_path" ]] || die "Review file already exists: $review_path"
+        else
+          review_path="$(next_numbered_path "$topic_dir" review)"
+        fi
+        review_name="$(basename "$review_path")"
+        local review_num review_id_prefix
+        if [[ -n "$REVIEW_ID_PREFIX" ]]; then
+          review_id_prefix="$REVIEW_ID_PREFIX"
+        elif [[ "$review_name" =~ ^review([0-9]+)\.md$ ]]; then
+          review_num="${BASH_REMATCH[1]}"
+          review_id_prefix="R${review_num}-F"
+        else
+          review_id_prefix="R1-F"
+        fi
+        context_files="- $research_path"
+        if [[ -n "$memo_path" ]]; then
+          context_files+=$'\n'"- $memo_path"
+          memo_context="A team discussed the changes before implementation started (memo.md)."
+        else
+          memo_context="No team discussion memo is available for this review."
+        fi
+        if [[ -n "$plan_path" ]]; then
+          context_files+=$'\n'"- $plan_path"
+          plan_context="There is a plan that served as base (plan.md)."
+        else
+          plan_context="No implementation plan is available for this review."
+        fi
+        if [[ -n "$REVIEW_TARGET" ]]; then
+          review_intro="Review target:\n$REVIEW_TARGET\n\nDo not ask which PR or PR stack to review. Start the review for this target immediately."
+          review_task="I need review this target and create a $review_name file at $review_path. Do not overwrite an existing review file."
+        else
+          review_intro="Before you begin the actual review, ask me which PR or PR stack to review and what specifically to review, for example the full PR stack, just this PR, or the top 2 PRs on the stack. Do not start the review until I answer."
+          review_task="I need review this PR / PR stack and create a $review_name file at $review_path. Do not overwrite an existing review file."
+        fi
+        prompt="$review_intro
 
 Context files:
 $context_files
@@ -686,8 +711,9 @@ Task:
 $review_task $plan_context Initial research is available in research.md. $memo_context
 
 Assign every finding a stable id of the form ${review_id_prefix}001, ${review_id_prefix}002, ... (zero-padded to three digits, numbered in the order they appear in the review). The id must be visible in the finding heading so it can be referenced later during fix sessions."
-      env_args+=("$MEMO_TARGET_ENV_VAR=$review_path")
-      cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review $prompt")
+        env_args+=("$MEMO_TARGET_ENV_VAR=$review_path")
+        cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review $prompt")
+      fi
       ;;
 
     fix)
@@ -737,9 +763,15 @@ apply_env_overrides
 require_cmd "$PI_BIN"
 
 if [[ "$CLI_MODE" == "true" ]]; then
-  [[ -n "$TOPIC" ]] || die "--topic is required in non-interactive mode"
   [[ -n "$STEP" ]] || die "--step is required in non-interactive mode"
-  [[ -d "$FEATURES_DIR/$TOPIC" ]] || die "Topic directory not found: $FEATURES_DIR/$TOPIC"
+  if [[ "$NO_TOPIC" == "true" ]]; then
+    [[ -z "$TOPIC" ]] || die "--topic cannot be used with --no-topic"
+    [[ "$STEP" == "team-review" ]] || die "--no-topic is only supported for team-review"
+    [[ -n "$REVIEW_TARGET" ]] || die "--review-target is required with --no-topic"
+  else
+    [[ -n "$TOPIC" ]] || die "--topic is required in non-interactive mode"
+    [[ -d "$FEATURES_DIR/$TOPIC" ]] || die "Topic directory not found: $FEATURES_DIR/$TOPIC"
+  fi
 else
   TOPIC="$(select_topic)"
   STEP="$(select_step)"
