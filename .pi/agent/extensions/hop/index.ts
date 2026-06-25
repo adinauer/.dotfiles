@@ -508,7 +508,7 @@ export default function hop(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event) => {
 		if (!selectedTopic) return;
 		return {
-			systemPrompt: `${event.systemPrompt}\n\nHop topic context:\n- Selected topic: ${selectedTopic.topic}\n- Topic directory: ${selectedTopic.dir}\n- Use /topic status to inspect it, /topic command <step> to build a hop command, and /topic review to start a team review session.`,
+			systemPrompt: `${event.systemPrompt}\n\nHop topic context:\n- Selected topic: ${selectedTopic.topic}\n- Topic directory: ${selectedTopic.dir}\n- Use /topic status to inspect it and /topic command <step> to build a hop command. When launching hop sessions on the user's behalf, run the generated command in a new tmux window instead of self-invoking /topic review.`,
 		};
 	});
 
@@ -530,6 +530,7 @@ export default function hop(pi: ExtensionAPI) {
 		promptGuidelines: [
 			"Use hop_topic when the user asks about the current hop topic, available topics, or how to launch hop steps.",
 			"Use hop_topic action=command to dry-run hop steps before asking the user to launch them.",
+			"After the user confirms launch, run the returned command in a new tmux window; do not self-invoke /topic review with execute_command.",
 			"Use noTopic=true with reviewTarget for ad-hoc PR reviews without topic files.",
 		],
 		parameters: Type.Object({
