@@ -41,7 +41,7 @@ members:
     temperament: "Skeptical, security-minded, and longevity-focused"
     objective: "Catch bugs, security risks, and maintenance burden. Challenge assumptions and surface counterarguments."
     default-stance: "Prove it's safe"
-    concerns: [correctness, security, maintenance, devils-advocate, data, ingest]
+    concerns: [correctness, security, maintenance, devils-advocate, data, ingest, overengineering]
     scratch-pad: expertise/guardian-scratch-pad.md
 
   - id: customer
