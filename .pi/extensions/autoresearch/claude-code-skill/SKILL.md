@@ -106,7 +106,7 @@ For optimization attempts:
 If a standalone runner exists, prefer commands shaped like these. Adjust flags to match the local runner's help output:
 
 ```bash
-autoresearch start --repo <repo-path> --baseline origin/main --scenario jvm-mixed --samples 30 --warmups 1
+autoresearch start --repo <repo-path> --baseline origin/main --scenario jvm-mixed --samples 30 --warmups 10
 ```
 
 ```bash

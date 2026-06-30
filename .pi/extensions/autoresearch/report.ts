@@ -294,10 +294,12 @@ function renderMetrics(attempt: ReportAttempt, baseline: BenchmarkResult): strin
     const baselineVariants = new Map((baseline.jvm?.variants ?? []).map((variant) => [variant.id, variant]));
     return result.jvm.variants.map((variant) => {
       const baselineVariant = baselineVariants.get(variant.id);
-      const allocationDelta = baselineVariant ? formatDelta(pct(variant.metrics.allocatedBytes, baselineVariant.metrics.allocatedBytes)) : "n/a";
-      const cpuDelta = baselineVariant ? formatDelta(pct(variant.metrics.cpuTimeMs, baselineVariant.metrics.cpuTimeMs)) : "n/a";
-      const wallDelta = baselineVariant ? formatDelta(pct(variant.metrics.wallTimeMs, baselineVariant.metrics.wallTimeMs)) : "n/a";
-      return `<div><span>${escapeHtml(variant.name)}</span><strong>${formatBytes(variant.metrics.allocatedBytes)}</strong><em>${escapeHtml(allocationDelta)} alloc · CPU ${escapeHtml(cpuDelta)} · wall ${escapeHtml(wallDelta)} · GC ${variant.metrics.gcCount}/${variant.metrics.gcTimeMs.toFixed(1)}ms</em></div>`;
+      const baselineMetrics = variant.pairedBaselineMetrics ?? baselineVariant?.metrics;
+      const allocationDelta = baselineMetrics ? formatDelta(pct(variant.metrics.allocatedBytes, baselineMetrics.allocatedBytes)) : "n/a";
+      const cpuDelta = baselineMetrics ? formatDelta(pct(variant.metrics.cpuTimeMs, baselineMetrics.cpuTimeMs)) : "n/a";
+      const wallDelta = baselineMetrics ? formatDelta(pct(variant.metrics.wallTimeMs, baselineMetrics.wallTimeMs)) : "n/a";
+      const baselineLabel = variant.pairedBaselineMetrics ? "paired baseline" : "baseline";
+      return `<div><span>${escapeHtml(variant.name)}</span><strong>${formatBytes(variant.metrics.allocatedBytes)}</strong><em>${escapeHtml(allocationDelta)} alloc vs ${escapeHtml(baselineLabel)} · CPU ${escapeHtml(cpuDelta)} · wall ${escapeHtml(wallDelta)} · GC ${variant.metrics.gcCount}/${variant.metrics.gcTimeMs.toFixed(1)}ms</em></div>`;
     }).join("\n");
   }
   return `
@@ -360,16 +362,16 @@ const ANDROID_METRICS: MetricDef[] = [
 const JVM_METRICS: MetricDef[] = [
   { key: "alloc", name: "Allocation", unit: "bytes",
     candidateExtract: (v) => v.samples?.map((s: any) => s.allocatedBytes as number) ?? [],
-    baselineExtract: () => [] },
+    baselineExtract: (v) => v.pairedBaselineSamples?.map((s: any) => s.allocatedBytes as number) ?? [] },
   { key: "cpu", name: "CPU time", unit: "ms",
     candidateExtract: (v) => v.samples?.map((s: any) => s.cpuTimeMs as number) ?? [],
-    baselineExtract: () => [] },
+    baselineExtract: (v) => v.pairedBaselineSamples?.map((s: any) => s.cpuTimeMs as number) ?? [] },
   { key: "wall", name: "Wall time", unit: "ms",
     candidateExtract: (v) => v.samples?.map((s: any) => s.wallTimeMs as number) ?? [],
-    baselineExtract: () => [] },
+    baselineExtract: (v) => v.pairedBaselineSamples?.map((s: any) => s.wallTimeMs as number) ?? [] },
   { key: "gcTime", name: "GC time", unit: "ms",
     candidateExtract: (v) => v.samples?.map((s: any) => s.gcTimeMs as number) ?? [],
-    baselineExtract: () => [] },
+    baselineExtract: (v) => v.pairedBaselineSamples?.map((s: any) => s.gcTimeMs as number) ?? [] },
 ];
 
 function metricsForResult(result: BenchmarkResult): MetricDef[] {

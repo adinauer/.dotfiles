@@ -110,6 +110,9 @@ export async function startFakeRelay(): Promise<RelayRuntime> {
   };
 }
 
+const JVM_MIN_WARMUPS = 10;
+const JVM_QUIESCE_MS = 1_000;
+
 const GRADLE_INIT_SCRIPT = `
 allprojects { p ->
   if (p.path != ':sentry') return
@@ -133,7 +136,8 @@ allprojects { p ->
         jvmArgs '-Xms512m', '-Xmx512m'
         systemProperty 'autoresearch.relay.port', p.findProperty('autoresearchRelayPort') ?: '0'
         systemProperty 'autoresearch.samples', p.findProperty('autoresearchSamples') ?: '30'
-        systemProperty 'autoresearch.warmups', p.findProperty('autoresearchWarmups') ?: '1'
+        systemProperty 'autoresearch.warmups', p.findProperty('autoresearchWarmups') ?: '10'
+        systemProperty 'autoresearch.quiesce.ms', p.findProperty('autoresearchQuiesceMs') ?: '1000'
         systemProperty 'autoresearch.performance.enabled', p.findProperty('autoresearchPerformanceEnabled') ?: 'true'
       }
     }
@@ -173,6 +177,38 @@ const JVM_VARIANTS: Array<{ id: string; name: string; performanceEnabled: boolea
   { id: "performance-enabled", name: "Performance enabled", performanceEnabled: true },
 ];
 
+function hashString(value: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function orderedJvmVariants(runKey: string): typeof JVM_VARIANTS {
+  return [...JVM_VARIANTS].sort((a, b) => hashString(`${runKey}:${a.id}`) - hashString(`${runKey}:${b.id}`));
+}
+
+async function ensureJvmBaselineWorktree(pi: ExtensionAPI, root: string, config: RunConfig, signal?: AbortSignal): Promise<string> {
+  const baselineRoot = path.join(path.dirname(root), "baseline-worktree-jvm");
+  try {
+    const commit = await currentCommit(pi, baselineRoot, signal);
+    if (commit === config.baselineSha) return baselineRoot;
+  } catch {
+    // Recreate missing or invalid baseline worktrees below.
+  }
+
+  await pi.exec("git", ["-C", config.repo, "worktree", "remove", "--force", baselineRoot], { signal, timeout: 5 * 60 * 1000 }).catch(() => undefined);
+  await fsp.rm(baselineRoot, { recursive: true, force: true });
+  await ensureDir(path.dirname(baselineRoot));
+  const result = await pi.exec("git", ["-C", config.repo, "worktree", "add", "--detach", baselineRoot, config.baselineSha], { signal, timeout: 5 * 60 * 1000 });
+  if (result.code !== 0) {
+    throw new Error(`Creating JVM paired baseline worktree failed\n${truncateText(result.stderr || result.stdout || "", 4000)}`);
+  }
+  return baselineRoot;
+}
+
 function sumBenchmarkSamples(samples: BenchmarkSample[]): BenchmarkSample {
   return samples.reduce<BenchmarkSample>((sum, sample) => ({
     allocatedBytes: sum.allocatedBytes + sample.allocatedBytes,
@@ -204,6 +240,7 @@ async function runBenchmarkVariant(
   root: string,
   config: RunConfig,
   variant: { id: string; name: string; performanceEnabled: boolean },
+  warmups: number,
   signal?: AbortSignal,
   onUpdate?: (update: any) => void,
 ): Promise<JvmVariantResult> {
@@ -218,7 +255,8 @@ async function runBenchmarkVariant(
       ":sentry:autoresearchBenchmark",
       `-PautoresearchRelayPort=${relay.port}`,
       `-PautoresearchSamples=${config.samples}`,
-      `-PautoresearchWarmups=${config.warmups}`,
+      `-PautoresearchWarmups=${warmups}`,
+      `-PautoresearchQuiesceMs=${JVM_QUIESCE_MS}`,
       `-PautoresearchPerformanceEnabled=${variant.performanceEnabled ? "true" : "false"}`,
       "--no-daemon",
       "--console=plain",
@@ -258,10 +296,42 @@ export async function runBenchmark(
   await installBenchmarkHarness(root);
 
   try {
+    const effectiveWarmups = Math.max(config.warmups, JVM_MIN_WARMUPS);
+    const runKey = `${config.runId}:${kind}:${Date.now()}`;
+    const baselineRoot = kind === "candidate" ? await ensureJvmBaselineWorktree(pi, root, config, signal) : null;
+    if (baselineRoot) await installBenchmarkHarness(baselineRoot);
+
     const variants: JvmVariantResult[] = [];
-    for (const variant of JVM_VARIANTS) {
-      onUpdate?.({ content: [{ type: "text", text: `Running JVM benchmark variant: ${variant.name}` }] });
-      variants.push(await runBenchmarkVariant(pi, root, config, variant, signal, onUpdate));
+    for (const variant of orderedJvmVariants(runKey)) {
+      const candidateFirst = baselineRoot != null && hashString(`${runKey}:${variant.id}:candidate-first`) % 2 === 0;
+      let pairedBaseline: JvmVariantResult | null = null;
+      let candidate: JvmVariantResult | null = null;
+
+      const runBaseline = async () => {
+        if (!baselineRoot) return;
+        onUpdate?.({ content: [{ type: "text", text: `Running paired JVM baseline variant: ${variant.name}` }] });
+        pairedBaseline = await runBenchmarkVariant(pi, baselineRoot, config, variant, effectiveWarmups, signal, onUpdate);
+      };
+      const runCandidate = async () => {
+        onUpdate?.({ content: [{ type: "text", text: `Running JVM benchmark variant: ${variant.name} (${config.samples} samples, ${effectiveWarmups} warmups)` }] });
+        candidate = await runBenchmarkVariant(pi, root, config, variant, effectiveWarmups, signal, onUpdate);
+      };
+
+      if (candidateFirst) {
+        await runCandidate();
+        await runBaseline();
+      } else {
+        await runBaseline();
+        await runCandidate();
+      }
+
+      if (!candidate) throw new Error(`JVM benchmark variant did not run: ${variant.name}`);
+      if (pairedBaseline) {
+        candidate.pairedBaselineMetrics = pairedBaseline.metrics;
+        candidate.pairedBaselineSamples = pairedBaseline.samples;
+        candidate.pairedBaselineRelay = pairedBaseline.relay;
+      }
+      variants.push(candidate);
     }
 
     const commitSha = await currentCommit(pi, root, signal);

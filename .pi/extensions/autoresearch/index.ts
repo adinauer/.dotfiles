@@ -128,7 +128,7 @@ function setReadyWidget(ctx: any) {
 function helpText(): string {
   return [
     "Autoresearch commands:",
-    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init|android-pocket-casts-startup] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 30] [--warmups 1] [--cpu-wall-regression-threshold 1.00] [--android-first-capture-guard-tolerance 0.20] [--android-startup-mode first-run|secondary-clean] [--android-device <serial>] [--no-worker]",
+    "  /autoresearch start [freeform text] [--scenario jvm-mixed|android-init|android-pocket-casts-startup] [--repo ~/repos/sentry-java] [--baseline origin/main] [--reference-run <run-id-or-path>[,...]] [--run-id <id>] [--batch-limit 10] [--samples 30] [--warmups 10 for jvm, 1 for android] [--cpu-wall-regression-threshold 1.00] [--android-first-capture-guard-tolerance 0.20] [--android-startup-mode first-run|secondary-clean] [--android-device <serial>] [--no-worker]",
     "  /autoresearch start continue from latest on origin/main",
     "  /autoresearch resume [run-id-or-path]",
     "  /autoresearch status",
@@ -654,7 +654,7 @@ async function writeRunReadme(config: RunConfig, baseline: BenchmarkResult): Pro
     ? "Reduce Sentry Android SDK overhead in a real open-source app startup path. The scenario builds a generated Pocket Casts benchmark copy, adds direct `SentryAndroid.init`, disables unrelated startup network/background systems consistently for every sample, clears app data before every startup sample, skips onboarding in benchmark mode, calls `reportFullyDrawn()` at first pre-draw, scores cold startup from Perfetto `android_startups` metrics, and runs a post-start first captured event guard."
     : isAndroid
       ? "Reduce Android app startup overhead from adding Sentry. Manual cold startup and auto-provider cold startup are co-primary and both are scored from Perfetto `android_startups` metrics. Every sample also runs a post-start first captured event guard; first-capture duration and Sentry executor delay must not regress. Harness app-startup slices and direct `SentryAndroid.init` timing are diagnostic only. A separate btrace diagnostic trace is captured after scored samples for method-level analysis only. Do not add production SDK trace hooks for measurement."
-      : "Reduce JVM/core Sentry Java SDK allocation and GC overhead for the mixed workload in this worktree. The scenario measures both performance-disabled and performance-enabled variants. CPU and wall time are guardrails, not the primary score. Do not optimize Android or Spring Boot for this v1 run.";
+      : "Reduce JVM/core Sentry Java SDK allocation and GC overhead for the mixed workload in this worktree. The scenario measures both performance-disabled and performance-enabled variants in shuffled order, and candidate runs include fresh paired baseline reruns. CPU and wall time are guardrails, not the primary score. Do not optimize Android or Spring Boot for this v1 run.";
   const workflowStep = isAndroid
     ? "The tool commits each attempt on its own branch, then switches to a fresh branch at the baseline for the next attempt. Keep decisions follow a Pareto policy across both Android variants."
     : "The tool commits each attempt on its own branch, then switches to a fresh branch at the baseline for the next attempt.";
@@ -681,9 +681,10 @@ ${objective}
 - Batch limit: ${config.batchLimit}
 - Batch size: ${config.batchSize ?? config.batchLimit}
 - Samples: ${config.samples}
-- Warmups: ${config.warmups}
+- Warmups: ${config.warmups}${!isAndroid && config.warmups < 10 ? " (JVM runner uses minimum 10)" : ""}
 - Android startup mode: ${isAndroid ? (config.androidStartupMode ?? "first-run") : "n/a"}
 - Android paired baseline: ${isAndroid ? (config.androidInterleavedBaseline === false ? "disabled (using initial baseline)" : "enabled (baseline and candidate are rerun per variant sample)") : "n/a"}
+- JVM paired baseline: ${isAndroid ? "n/a" : "enabled for candidate runs"}
 - Android btrace diagnostic: ${config.androidBtraceEnabled === false ? "disabled" : `enabled (${config.androidBtraceDurationSeconds ?? 8}s, sample interval ${config.androidBtraceSampleIntervalNs ?? 1000000}ns, diagnostic-only)`}
 - Android first-capture guardrail: ${isAndroid ? `${((config.androidFirstCaptureGuardTolerance ?? 0.20) * 100).toFixed(1)}%` : "n/a"}
 - CPU/wall guardrail: ${(config.cpuWallRegressionThreshold * 100).toFixed(1)}%
@@ -855,7 +856,7 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
       ? `Scenario: android-pocket-casts-startup. Optimize Sentry Android SDK overhead in the generated Pocket Casts benchmark app. Startup is scored from Perfetto android_startups metrics. Every sample clears app data first, skips onboarding, calls reportFullyDrawn at first pre-draw, and runs a post-start first captured event guard so attempts compare SDK changes rather than app-state drift. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}.`
       : config?.runnerType === "android-init-perfetto"
         ? `Scenario: android-init. Optimize Android app startup overhead from adding Sentry. Manual cold start and auto-provider cold start are co-primary and both are scored from Perfetto android_startups metrics; Android startup mode is ${config.androidStartupMode ?? "first-run"}; variants are measured in an interleaved order against the initial baseline. Every sample also runs a post-start first captured event guard and fails if first-capture duration or Sentry executor delay regresses. Perfetto traces are under ${config.artifactRoot ?? "the artifact root"}. Harness app-startup slices and direct SentryAndroid.init timing are diagnostic only. Do not add production SDK trace hooks.`
-        : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured.";
+        : "Scenario: jvm-mixed. Optimize JVM/core allocation and GC overhead for the mixed fake-Relay workload. Both performance-disabled and performance-enabled variants are measured in shuffled order, with fresh paired baseline reruns for candidate measurements.";
     return {
       systemPrompt: `${event.systemPrompt}\n\n# Autoresearch Run Context\nYou are in an autoresearch worktree. ${scenarioLine} Read autoresearch.md, modify SDK code only, then use run_experiment and log_experiment for each candidate. Each candidate must be an independent patch against baseline ${config?.baselineSha ?? "unknown"}; do not stack changes on top of previous winners. log_experiment commits every attempt on its own branch, then switches to a fresh baseline branch for the next attempt. Current run: ${config?.runId ?? "unknown"}. Experiments: ${count}/${config?.batchLimit ?? "?"}. Next attempt ID: ${nextAttemptId}. Current best standalone candidate: ${best ? formatMetricSummary(best) : "unknown"}.\n\nReferenced previous attempts to avoid repeating:\n${referenceContext}\n\n${userInstructionSection}${closingGuidance}`,
     };
@@ -1007,7 +1008,8 @@ export default function autoresearchExtension(pi: ExtensionAPI) {
         const batchLimit = Math.max(1, Math.floor(optionNumber(draftParsed.options, "batch-limit", batchLimitFallback)));
         const androidRunner = isAndroidRunner(scenario.runnerType);
         const samples = Math.max(1, Math.floor(optionNumber(draftParsed.options, "samples", 30)));
-        const warmups = Math.max(0, Math.floor(optionNumber(draftParsed.options, "warmups", 1)));
+        const warmupsDefault = scenario.runnerType === "jvm-gradle-fake-relay" ? 10 : 1;
+        const warmups = Math.max(0, Math.floor(optionNumber(draftParsed.options, "warmups", warmupsDefault)));
         const thresholdDefault = scenario.regressionTolerance ?? (androidRunner ? 0.05 : 1.00);
         const cpuWallRegressionThreshold = Math.max(0, optionNumber(draftParsed.options, "cpu-wall-regression-threshold", thresholdDefault));
         const androidFirstCaptureGuardTolerance = androidRunner && scenario.firstCaptureGuardTolerance != null

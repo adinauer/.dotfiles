@@ -129,6 +129,9 @@ export interface JvmVariantResult {
   metrics: BenchmarkSample;
   samples: BenchmarkSample[];
   relay: RelaySummary;
+  pairedBaselineMetrics?: BenchmarkSample;
+  pairedBaselineSamples?: BenchmarkSample[];
+  pairedBaselineRelay?: RelaySummary;
   rawOutput?: string;
 }
 
@@ -311,6 +314,11 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function normalizedPct(candidate: number, candidateBase: number, best: number, bestBase: number): number | null {
+  if (!Number.isFinite(candidate) || !Number.isFinite(candidateBase) || !Number.isFinite(best) || !Number.isFinite(bestBase) || candidateBase === 0 || bestBase === 0) return null;
+  return pct(candidate / candidateBase, best / bestBase);
+}
+
 function compareAndroidResult(candidate: BenchmarkResult, best: BenchmarkResult, baseline: BenchmarkResult, threshold: number, guardThreshold = threshold): Comparison {
   const reasons: string[] = [];
   if (!candidate.ok) reasons.push(candidate.error || "candidate did not produce valid Android metrics");
@@ -411,17 +419,20 @@ function compareJvmResult(candidate: BenchmarkResult, best: BenchmarkResult, bas
       continue;
     }
 
-    const variantEnvelopeEquivalent = sameItemTypes(candidateVariant.relay, baselineVariant.relay);
+    const comparisonBaselineRelay = candidateVariant.pairedBaselineRelay ?? baselineVariant.relay;
+    const variantEnvelopeEquivalent = sameItemTypes(candidateVariant.relay, comparisonBaselineRelay);
     if (!variantEnvelopeEquivalent) {
       envelopeEquivalent = false;
       reasons.push(`${candidateVariant.name} fake Relay envelope count or item types differ from baseline`);
     }
 
-    const allocationDelta = pct(candidateVariant.metrics.allocatedBytes, bestVariant.metrics.allocatedBytes);
-    const gcTimeDelta = pct(candidateVariant.metrics.gcTimeMs, bestVariant.metrics.gcTimeMs);
-    const gcCountDelta = pct(candidateVariant.metrics.gcCount, bestVariant.metrics.gcCount);
-    const cpuDelta = pct(candidateVariant.metrics.cpuTimeMs, bestVariant.metrics.cpuTimeMs);
-    const wallDelta = pct(candidateVariant.metrics.wallTimeMs, bestVariant.metrics.wallTimeMs);
+    const candidateBase = candidateVariant.pairedBaselineMetrics ?? baselineVariant.metrics;
+    const bestBase = bestVariant.pairedBaselineMetrics ?? baselineVariant.metrics;
+    const allocationDelta = normalizedPct(candidateVariant.metrics.allocatedBytes, candidateBase.allocatedBytes, bestVariant.metrics.allocatedBytes, bestBase.allocatedBytes);
+    const gcTimeDelta = normalizedPct(candidateVariant.metrics.gcTimeMs, candidateBase.gcTimeMs, bestVariant.metrics.gcTimeMs, bestBase.gcTimeMs);
+    const gcCountDelta = normalizedPct(candidateVariant.metrics.gcCount, candidateBase.gcCount, bestVariant.metrics.gcCount, bestBase.gcCount);
+    const cpuDelta = normalizedPct(candidateVariant.metrics.cpuTimeMs, candidateBase.cpuTimeMs, bestVariant.metrics.cpuTimeMs, bestBase.cpuTimeMs);
+    const wallDelta = normalizedPct(candidateVariant.metrics.wallTimeMs, candidateBase.wallTimeMs, bestVariant.metrics.wallTimeMs, bestBase.wallTimeMs);
     if (allocationDelta != null) allocationDeltas.push(allocationDelta);
     if (gcTimeDelta != null) gcTimeDeltas.push(gcTimeDelta);
     if (gcCountDelta != null) gcCountDeltas.push(gcCountDelta);
@@ -433,9 +444,16 @@ function compareJvmResult(candidate: BenchmarkResult, best: BenchmarkResult, bas
       reasons.push(`${candidateVariant.name} CPU or wall time regressed beyond ${(threshold * 100).toFixed(1)}% guardrail`);
     }
 
-    const allocatedBetter = candidateVariant.metrics.allocatedBytes < bestVariant.metrics.allocatedBytes;
-    const gcBetter = candidateVariant.metrics.gcCount < bestVariant.metrics.gcCount || candidateVariant.metrics.gcTimeMs < bestVariant.metrics.gcTimeMs;
-    const allocationEqual = candidateVariant.metrics.allocatedBytes === bestVariant.metrics.allocatedBytes;
+    const candidateAllocRatio = candidateBase.allocatedBytes === 0 ? null : candidateVariant.metrics.allocatedBytes / candidateBase.allocatedBytes;
+    const bestAllocRatio = bestBase.allocatedBytes === 0 ? null : bestVariant.metrics.allocatedBytes / bestBase.allocatedBytes;
+    const candidateGcCountRatio = candidateBase.gcCount === 0 ? null : candidateVariant.metrics.gcCount / candidateBase.gcCount;
+    const bestGcCountRatio = bestBase.gcCount === 0 ? null : bestVariant.metrics.gcCount / bestBase.gcCount;
+    const candidateGcTimeRatio = candidateBase.gcTimeMs === 0 ? null : candidateVariant.metrics.gcTimeMs / candidateBase.gcTimeMs;
+    const bestGcTimeRatio = bestBase.gcTimeMs === 0 ? null : bestVariant.metrics.gcTimeMs / bestBase.gcTimeMs;
+    const allocatedBetter = candidateAllocRatio != null && bestAllocRatio != null && candidateAllocRatio < bestAllocRatio;
+    const gcBetter = (candidateGcCountRatio != null && bestGcCountRatio != null && candidateGcCountRatio < bestGcCountRatio)
+      || (candidateGcTimeRatio != null && bestGcTimeRatio != null && candidateGcTimeRatio < bestGcTimeRatio);
+    const allocationEqual = candidateAllocRatio != null && bestAllocRatio != null && candidateAllocRatio === bestAllocRatio;
     if (allocatedBetter || (allocationEqual && gcBetter)) improvedAny = true;
   }
 
@@ -520,7 +538,11 @@ export function formatMetricSummary(result: BenchmarkResult): string {
   }
   if (result.jvm) {
     return result.jvm.variants
-      .map((variant) => `${variant.id} alloc=${Math.round(variant.metrics.allocatedBytes).toLocaleString()}B cpu=${variant.metrics.cpuTimeMs.toFixed(1)}ms wall=${variant.metrics.wallTimeMs.toFixed(1)}ms`)
+      .map((variant) => {
+        const base = variant.pairedBaselineMetrics;
+        const allocDelta = base ? ` Δ=${formatDelta(pct(variant.metrics.allocatedBytes, base.allocatedBytes))}` : "";
+        return `${variant.id} alloc=${Math.round(variant.metrics.allocatedBytes).toLocaleString()}B${allocDelta} cpu=${variant.metrics.cpuTimeMs.toFixed(1)}ms wall=${variant.metrics.wallTimeMs.toFixed(1)}ms`;
+      })
       .join("  ") || "jvm=no variants";
   }
   const m = result.metrics;

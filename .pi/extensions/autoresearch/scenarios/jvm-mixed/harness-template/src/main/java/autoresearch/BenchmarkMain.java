@@ -17,6 +17,7 @@ public final class BenchmarkMain {
   private static final int EVENTS_PER_SAMPLE = 6;
   private static final int LOGS_PER_SAMPLE = 12;
   private static final long FLUSH_TIMEOUT_MS = 10_000L;
+  private static final long DEFAULT_QUIESCE_MS = 1_000L;
 
   private static final class Sample {
     long allocatedBytes;
@@ -28,30 +29,31 @@ public final class BenchmarkMain {
 
   public static void main(String[] args) throws Exception {
     int samples = Integer.parseInt(System.getProperty("autoresearch.samples", "30"));
-    int warmups = Integer.parseInt(System.getProperty("autoresearch.warmups", "1"));
+    int warmups = Integer.parseInt(System.getProperty("autoresearch.warmups", "10"));
     int port = Integer.parseInt(System.getProperty("autoresearch.relay.port", "0"));
+    long quiesceMs = Long.parseLong(System.getProperty("autoresearch.quiesce.ms", String.valueOf(DEFAULT_QUIESCE_MS)));
     boolean performanceEnabled = Boolean.parseBoolean(System.getProperty("autoresearch.performance.enabled", "true"));
     if (port <= 0) throw new IllegalArgumentException("autoresearch.relay.port is required");
 
     enableAllocationCounters();
 
     for (int i = 0; i < warmups; i++) {
-      runMeasuredWorkload(port, -1 - i, performanceEnabled);
+      runMeasuredWorkload(port, -1 - i, performanceEnabled, quiesceMs);
       System.gc();
-      Thread.sleep(100L);
+      Thread.sleep(quiesceMs);
     }
 
     List<Sample> results = new ArrayList<Sample>();
     for (int i = 0; i < samples; i++) {
       System.gc();
-      Thread.sleep(100L);
-      results.add(runMeasuredWorkload(port, i, performanceEnabled));
+      Thread.sleep(quiesceMs);
+      results.add(runMeasuredWorkload(port, i, performanceEnabled, quiesceMs));
     }
 
     System.out.println("AUTORESEARCH_RESULT_JSON=" + toJson(results));
   }
 
-  private static Sample runMeasuredWorkload(int port, int iteration, boolean performanceEnabled) {
+  private static Sample runMeasuredWorkload(int port, int iteration, boolean performanceEnabled, long quiesceMs) throws InterruptedException {
     Sample before = snapshot();
     long startWall = System.nanoTime();
 
@@ -105,6 +107,7 @@ public final class BenchmarkMain {
     Sample after = snapshot();
     long endWall = System.nanoTime();
     Sentry.close();
+    Thread.sleep(quiesceMs);
 
     Sample result = new Sample();
     result.allocatedBytes = Math.max(0L, after.allocatedBytes - before.allocatedBytes);
