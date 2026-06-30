@@ -13,6 +13,9 @@
 # pi: auth credentials
 .pi/agent/auth.json
 
+# pi: trust store
+.pi/agent/trust.json
+
 # pi: cloned git repos (packages/skills installed via git)
 .pi/agent/git/
 
