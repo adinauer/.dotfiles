@@ -17,7 +17,7 @@ limits:
   max_budget_usd: 50.00
 
 control:
-  grace_period_seconds: 30
+  grace_period_seconds: 180
   worker_timeout_seconds: 300
   max_parallel: 8
   prewarm_at_begin: true

@@ -10,11 +10,11 @@ import { Type } from "@sinclair/typebox";
 
 type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
-type TeamMemberConfig = { id: string; name: string; model: string; thinking?: ThinkingLevel; color: string; temperament: string; objective: string; "default-stance": string; concerns: string[]; "scratch-pad": string; "read-pads"?: string[]; template?: string };
+type TeamMemberConfig = { id: string; name: string; model: string; thinking?: ThinkingLevel; color: string; temperament: string; objective: string; "default-stance": string; concerns: string[]; "scratch-pad": string; "read-pads"?: string[]; template?: string; subteam?: TeamMemberConfig[] };
 type LeaderConfig = { id: string; name: string; model: string; thinking?: ThinkingLevel; color: string; temperament: string; objective: string; "default-stance": string; concerns: string[]; "scratch-pad": string; "read-pads"?: string[] };
 type ScoutConfig = { id: string; name: string; model: string; thinking?: ThinkingLevel; color: string; recon?: boolean; "fact-check"?: boolean; instructions?: string; "instructions-file"?: string };
 type TeamFile = { leader?: LeaderConfig; members: TeamMemberConfig[]; scouts?: ScoutConfig[] };
-type ResolvedTeam = { leader: LeaderConfig; members: TeamMemberConfig[]; scouts: ScoutConfig[] };
+type ResolvedTeam = { leader: LeaderConfig; members: TeamMemberConfig[]; allMembers: TeamMemberConfig[]; childrenOf: Map<string, string[]>; scouts: ScoutConfig[] };
 type Config = {
   version: number;
   paths: { root: string; briefs_dir: string; memos_dir: string; concerns_dir: string; expertise_dir: string; deliberations_dir: string; teams_dir: string };
@@ -36,7 +36,7 @@ type Config = {
 };
 
 type ExpertiseOrSkill = { path: string; "use-when"?: string; useWhen?: string };
-type AgentDef = { id: string; filePath: string; color: string; name: string; model?: string; thinking?: ThinkingLevel; expertise: ExpertiseOrSkill[]; readExpertise: ExpertiseOrSkill[]; skills: ExpertiseOrSkill[]; body: string; isScout?: boolean };
+type AgentDef = { id: string; filePath: string; color: string; name: string; model?: string; thinking?: ThinkingLevel; expertise: ExpertiseOrSkill[]; readExpertise: ExpertiseOrSkill[]; skills: ExpertiseOrSkill[]; body: string; subteamIds: string[]; isScout?: boolean };
 type AgentRuntime = {
   cost: number;
   outgoing: number;
@@ -312,18 +312,41 @@ async function loadTeamFile(cfg: Config, teamName: string): Promise<TeamFile> {
   return parsed;
 }
 
-function resolveTeam(cfg: Config, teamFile: TeamFile): ResolvedTeam {
-  return {
-    leader: teamFile.leader ?? cfg.leader!,
-    members: teamFile.members,
-    scouts: teamFile.scouts || [],
+function flattenTeamMembers(members: TeamMemberConfig[]): { flat: TeamMemberConfig[]; childrenOf: Map<string, string[]> } {
+  const flat: TeamMemberConfig[] = [];
+  const childrenOf = new Map<string, string[]>();
+  const walk = (list: TeamMemberConfig[]) => {
+    for (const m of list) {
+      flat.push(m);
+      if (m.subteam?.length) {
+        childrenOf.set(m.id, m.subteam.map((c) => c.id));
+        walk(m.subteam);
+      }
+    }
   };
+  walk(members);
+  return { flat, childrenOf };
+}
+
+function resolveTeam(cfg: Config, teamFile: TeamFile): ResolvedTeam {
+  const leader = teamFile.leader ?? cfg.leader!;
+  const { flat: allMembers, childrenOf } = flattenTeamMembers(teamFile.members);
+  const scouts = teamFile.scouts || [];
+
+  const ids = [leader.id, ...allMembers.map((m) => m.id), ...scouts.map((s) => s.id)];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (seen.has(id)) throw new Error(`Duplicate agent id "${id}" in team file — ids (including subteam members) must be unique.`);
+    seen.add(id);
+  }
+
+  return { leader, members: teamFile.members, allMembers, childrenOf, scouts };
 }
 
 function allParticipantConfigs(team: ResolvedTeam): Array<{ id: string; name: string; color: string }> {
   return [
     { id: team.leader.id, name: team.leader.name, color: team.leader.color },
-    ...team.members,
+    ...team.allMembers,
     ...team.scouts,
   ];
 }
@@ -383,7 +406,7 @@ async function loadAgents(cfg: Config, team: ResolvedTeam): Promise<Map<string, 
       templateBody: leaderTemplateBody,
       templatePath: leaderTemplatePath,
     },
-    ...team.members.map((m) => ({
+    ...team.allMembers.map((m) => ({
       id: m.id,
       name: m.name,
       model: m.model,
@@ -432,6 +455,7 @@ async function loadAgents(cfg: Config, team: ResolvedTeam): Promise<Map<string, 
       readExpertise,
       skills,
       body,
+      subteamIds: team.childrenOf.get(e.id) || [],
     });
   }
 
@@ -454,6 +478,7 @@ async function loadAgents(cfg: Config, team: ResolvedTeam): Promise<Map<string, 
       readExpertise: [],
       skills: [],
       body,
+      subteamIds: [],
       isScout: true,
     });
   }
@@ -594,7 +619,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
   let startupLock: Promise<void> = Promise.resolve();
   const startupPromises = new Map<string, Promise<boolean>>();
 
-  const graceSeconds = () => state?.config.control?.grace_period_seconds ?? 30;
+  const graceSeconds = () => state?.config.control?.grace_period_seconds ?? 180;
   const workerTimeout = () => state?.config.control?.worker_timeout_seconds ?? 180;
   const startupGapMs = () => state?.config.control?.prewarm_startup_gap_ms ?? 700;
   const contextSoftLimitRatio = () => state?.config.control?.context_soft_limit_ratio ?? 0.8;
@@ -602,7 +627,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
 
   const allSubagentIds = (): string[] => {
     if (!state) return [];
-    return [...state.team.members.map((m) => m.id), ...state.team.scouts.map((s) => s.id)];
+    return [...state.team.allMembers.map((m) => m.id), ...state.team.scouts.map((s) => s.id)];
   };
 
   const getSessionPath = (agentId: string): string => state!.workerSessions[agentId];
@@ -671,24 +696,31 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
     return entries[0]?.[0];
   };
 
-  const runPool = async <T, R>(items: T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<PromiseSettledResult<R>[]> => {
-    const results: PromiseSettledResult<R>[] = new Array(items.length);
-    let nextIndex = 0;
-
-    const runNext = async (): Promise<void> => {
-      while (nextIndex < items.length) {
-        const idx = nextIndex++;
-        try {
-          results[idx] = { status: "fulfilled", value: await fn(items[idx]) };
-        } catch (e: any) {
-          results[idx] = { status: "rejected", reason: e };
-        }
+  // Shared concurrency gate: acquire() around each actual subprocess spawn so max_parallel is a true
+  // system-wide cap even across a recursive subteam tree (parents awaiting children hold no permit).
+  const semaphoreInstance = (limit: number) => {
+    let active = 0;
+    const queue: Array<() => void> = [];
+    const acquire = (): Promise<void> => {
+      if (active < limit) {
+        active++;
+        return Promise.resolve();
       }
+      return new Promise<void>((resolve) => {
+        queue.push(() => {
+          active++;
+          resolve();
+        });
+      });
     };
-
-    await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => runNext()));
-    return results;
+    const release = () => {
+      active--;
+      const next = queue.shift();
+      if (next) next();
+    };
+    return { acquire, release };
   };
+  const createSemaphore = (limit: number) => semaphoreInstance(Math.max(1, limit));
 
   const emitBus = async (
     type: BusEventType,
@@ -985,7 +1017,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
     promptText: string,
     sdkEngineerMessage: string,
     parentToolCallId: string,
-    opts?: { modelOverride?: string; sessionPath?: string },
+    opts?: { modelOverride?: string; sessionPath?: string; subteamBlock?: string },
   ): Promise<{
     status: "completed" | "failed" | "timeout" | "cancelled" | "partial";
     text: string;
@@ -1041,7 +1073,8 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       .replaceAll("{{FINDINGS_DIR}}", state.findingsDir || "")
       .replaceAll("{{AGENT_ID}}", agent.id)
       .replaceAll("{{PR_INPUT}}", state.prInput || "")
-      .replaceAll("{{REPORT_PATH}}", state.reportPath || state.memoPath);
+      .replaceAll("{{REPORT_PATH}}", state.reportPath || state.memoPath)
+      .replaceAll("{{SUBTEAM_BLOCK}}", opts?.subteamBlock || "");
 
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "sdk-team-agent-"));
     const promptPath = path.join(tmpDir, `${agent.id}.md`);
@@ -1240,6 +1273,183 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       warnings,
       errorText: attempt.errorText,
     };
+  };
+
+  type SubagentCallResult = Awaited<ReturnType<typeof runSubagent>>;
+  type NodeResult = {
+    id: string;
+    agent: AgentDef;
+    usedModel?: string;
+    usedThinking?: ThinkingLevel;
+    result: { status: SubagentCallResult["status"]; text: string; cost: number; contextTokens: number; model?: string; warnings: string[] };
+  };
+
+  // Runs a single agent's own subprocess call (leaf work, or a subteam-parent's synthesis call).
+  // The semaphore guards only the actual subprocess spawn(s), never time spent waiting on children,
+  // so max_parallel remains a true system-wide concurrency cap across a recursive subteam tree.
+  const callAgent = async (
+    agent: AgentDef,
+    roundId: string,
+    messageId: string,
+    message: string,
+    toolCallId: string,
+    subteamBlock: string,
+    semaphore: { acquire: () => Promise<void>; release: () => void },
+    ctx: any,
+  ): Promise<NodeResult> => {
+    if (state?.cancelRequested) {
+      return {
+        id: agent.id,
+        agent,
+        usedModel: agent.model,
+        usedThinking: extractConfiguredThinking(agent.model, agent.thinking).thinking,
+        result: { status: "cancelled", text: "(cancelled)", cost: 0, contextTokens: 0, model: agent.model, warnings: [] },
+      };
+    }
+
+    const ready = await ensureSubagentReady(agent.id, ctx);
+    if (!ready) {
+      return {
+        id: agent.id,
+        agent,
+        usedModel: agent.model,
+        usedThinking: extractConfiguredThinking(agent.model, agent.thinking).thinking,
+        result: { status: "failed", text: "(agent startup failed)", cost: 0, contextTokens: 0, model: agent.model, warnings: [] },
+      };
+    }
+
+    const sessionPath = getSessionPath(agent.id);
+
+    if (shouldResetContextBeforeRound(agent.id, agent.model)) {
+      await clearAgentSession(agent.id);
+      await emitBus("agent_progress", { agent_id: agent.id, context_reset: true, reason: "context_soft_limit" }, roundId, messageId);
+      await tmuxLog(agent.id, `[${new Date().toISOString()}] CONTEXT RESET before round`);
+    }
+
+    await semaphore.acquire();
+    let result: SubagentCallResult;
+    try {
+      result = await runSubagent(agent, roundId, messageId, message, message, toolCallId, {
+        sessionPath,
+        modelOverride: agent.model,
+        subteamBlock,
+      });
+    } finally {
+      semaphore.release();
+    }
+    let usedModel = result.model || agent.model;
+    let usedThinking = result.thinkingLevelUsed;
+
+    const terminalFailure = result.status === "failed" || result.status === "timeout" || result.status === "cancelled";
+    if (terminalFailure) {
+      markModelHealth(usedModel, false);
+      const fallbackModel = chooseHealthyFallbackModel(usedModel);
+      if (fallbackModel && fallbackModel !== usedModel) {
+        await emitBus(
+          "agent_progress",
+          { agent_id: agent.id, retry: true, retry_reason: result.status, from_model: usedModel, to_model: fallbackModel },
+          roundId,
+          messageId,
+        );
+        await tmuxLog(agent.id, `[${new Date().toISOString()}] RETRY model switch ${usedModel || "(unknown)"} -> ${fallbackModel}`);
+
+        if (shouldResetContextBeforeRound(agent.id, fallbackModel)) {
+          await clearAgentSession(agent.id);
+        }
+
+        await semaphore.acquire();
+        try {
+          result = await runSubagent(agent, roundId, `${messageId}-retry1`, message, message, toolCallId, {
+            sessionPath,
+            modelOverride: fallbackModel,
+            subteamBlock,
+          });
+        } finally {
+          semaphore.release();
+        }
+        usedModel = result.model || fallbackModel;
+        usedThinking = result.thinkingLevelUsed;
+      }
+    }
+
+    const ok = result.status === "completed" || result.status === "partial";
+    markModelHealth(usedModel, ok);
+
+    primeModelContextWindow(ctx, usedModel);
+    state!.runtime[agent.id].status = result.status as AgentRuntime["status"];
+    state!.runtime[agent.id].modelUsed = usedModel;
+    state!.runtime[agent.id].thinkingLevelUsed = usedThinking;
+    for (const warning of result.warnings) ctx.ui.notify(warning, "warning");
+    void updatePaneTitle(agent.id);
+
+    return { id: agent.id, agent, usedModel, usedThinking, result };
+  };
+
+  // Recursively dispatches a node: if it has a subteam, fans out to specialists first (in parallel),
+  // then feeds their responses into the parent's own call for synthesis. Leaf nodes (no subteam) just
+  // call the agent directly, identical to today's flat behavior. If synthesis fails/times out after
+  // the subteam produced usable output, falls back to raw concatenated specialist responses (status "partial")
+  // rather than losing that work.
+  const dispatchNode = async (
+    agent: AgentDef,
+    roundId: string,
+    message: string,
+    toolCallId: string,
+    semaphore: { acquire: () => Promise<void>; release: () => void },
+    ctx: any,
+  ): Promise<NodeResult> => {
+    const messageId = `${roundId}-${agent.id}`;
+
+    if (state?.cancelRequested) {
+      return {
+        id: agent.id,
+        agent,
+        usedModel: agent.model,
+        usedThinking: extractConfiguredThinking(agent.model, agent.thinking).thinking,
+        result: { status: "cancelled", text: "(cancelled)", cost: 0, contextTokens: 0, model: agent.model, warnings: [] },
+      };
+    }
+
+    const children = agent.subteamIds.map((id) => state!.agents.get(id)).filter((a): a is AgentDef => !!a);
+
+    let subteamBlock = "";
+    let childOutcomes: NodeResult[] = [];
+    if (children.length) {
+      for (const child of children) {
+        state!.runtime[child.id].status = "thinking";
+        state!.runtime[child.id].outgoing += 1;
+        await emitBus("dispatched", { from: agent.id, to: child.id }, roundId, `${roundId}-${child.id}`);
+        await updatePaneTitle(child.id);
+      }
+      updateWidget(ctx);
+
+      childOutcomes = await Promise.all(children.map((child) => dispatchNode(child, roundId, message, toolCallId, semaphore, ctx)));
+
+      subteamBlock = [
+        "### Subteam Input",
+        "Your specialists already responded below. Synthesize their input into one coherent stance — name each specialist explicitly and call out disagreements between them.",
+        "",
+        ...childOutcomes.map((c) => `**${c.agent.name}** (${c.result.status}):\n${c.result.text}`),
+      ].join("\n\n");
+    }
+
+    const callResult = await callAgent(agent, roundId, messageId, message, toolCallId, subteamBlock, semaphore, ctx);
+
+    const ownFailed = callResult.result.status === "failed" || callResult.result.status === "timeout" || callResult.result.status === "cancelled";
+    if (children.length && ownFailed) {
+      const usableChildren = childOutcomes.filter((c) => c.result.status === "completed" || c.result.status === "partial");
+      if (usableChildren.length) {
+        const fallbackText = [
+          `${agent.name} synthesis ${callResult.result.status} — raw specialist input follows:`,
+          ...usableChildren.map((c) => `[${c.agent.name}]: ${c.result.text}`),
+        ].join("\n\n");
+        callResult.result = { ...callResult.result, status: "partial", text: fallbackText };
+        state!.runtime[agent.id].status = "partial";
+        await updatePaneTitle(agent.id);
+      }
+    }
+
+    return callResult;
   };
 
   const startAgentSequentially = async (agentId: string, ctx: any): Promise<boolean> => {
@@ -1494,11 +1704,13 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
 
         const options = await Promise.all(teams.map(async (name) => {
           const tf = await loadTeamFile(cfg, name);
-          const count = tf.members.length;
+          const { flat } = flattenTeamMembers(tf.members);
+          const topLevelCount = tf.members.length;
+          const specialistCount = flat.length - topLevelCount;
           const scoutCount = tf.scouts?.length || 0;
           const isDefault = name === cfg["default-team"];
           const hasLeader = !!tf.leader;
-          return `${name}  (${count} members${scoutCount ? `, ${scoutCount} scouts` : ""}${isDefault ? ", default" : ""}${hasLeader ? ", custom leader" : ""})`;
+          return `${name}  (${topLevelCount} members${specialistCount ? ` +${specialistCount} specialists` : ""}${scoutCount ? `, ${scoutCount} scouts` : ""}${isDefault ? ", default" : ""}${hasLeader ? ", custom leader" : ""})`;
         }));
 
         const selected = await ctx.ui.select("Select Team", options);
@@ -1510,7 +1722,10 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         activeTeamName = selectedName;
         activeTeamPreview = team;
 
-        const memberSummary = team.members.map((m: any) => `  • ${m.name} — concerns: ${m.concerns.join(", ")}`).join("\n");
+        const memberSummary = team.members.map((m: any) => {
+          const specialists = team.childrenOf.get(m.id) || [];
+          return `  • ${m.name} — concerns: ${m.concerns.join(", ")}${specialists.length ? ` (+${specialists.length} specialists)` : ""}`;
+        }).join("\n");
         const scoutSummary = team.scouts.length ? "\nScouts:\n" + team.scouts.map((s: any) => `  🔍 ${s.name}${s.recon ? " [recon]" : ""}${s["fact-check"] ? " [fact-check]" : ""}`).join("\n") : "";
         ctx.ui.notify(`Team set: ${selectedName}\nLeader: ${team.leader.name}\nMembers:\n${memberSummary}${scoutSummary}`, "success");
         updateReadyWidget(cfg, team, ctx);
@@ -1757,7 +1972,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       const agentLogsDir = path.join(runDir, "agents");
       await ensureDir(agentLogsDir);
       const tmuxLogFiles: Record<string, string> = {};
-      for (const m of [...team.members, ...team.scouts]) {
+      for (const m of [...team.allMembers, ...team.scouts]) {
         const logFile = path.join(agentLogsDir, `${m.id}.log`);
         await fsp.writeFile(logFile, `=== ${m.id} agent log ===\n`, "utf8");
         tmuxLogFiles[m.id] = logFile;
@@ -1914,7 +2129,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       const agentLogsDir = path.join(runDir, "agents");
       await ensureDir(agentLogsDir);
       const tmuxLogFiles: Record<string, string> = {};
-      for (const m of [...team.members, ...team.scouts]) {
+      for (const m of [...team.allMembers, ...team.scouts]) {
         const logFile = path.join(agentLogsDir, `${m.id}.log`);
         await fsp.writeFile(logFile, `=== ${m.id} agent log ===\n`, "utf8");
         tmuxLogFiles[m.id] = logFile;
@@ -2057,87 +2272,14 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       updateWidget(ctx);
 
       const maxParallel = state.config.control?.max_parallel ?? 4;
+      const semaphore = createSemaphore(maxParallel);
 
       // Refresh widget periodically while subagents are running
       const widgetTimer = setInterval(() => updateWidget(ctx), 2000);
 
-      const settled = await runPool(agentJobs, maxParallel, async (job) => {
-        if (state?.cancelRequested) {
-          return {
-            id: job.id,
-            agent: job.agent,
-            usedModel: job.agent.model,
-            usedThinking: extractConfiguredThinking(job.agent.model, job.agent.thinking).thinking,
-            result: { status: "cancelled" as const, text: "(cancelled)", cost: 0, contextTokens: 0, model: job.agent.model, warnings: [] },
-          };
-        }
-
-        const messageId = `${roundId}-${job.id}`;
-        const ready = await ensureSubagentReady(job.id, ctx);
-        if (!ready) {
-          return {
-            id: job.id,
-            agent: job.agent,
-            usedModel: job.agent.model,
-            usedThinking: extractConfiguredThinking(job.agent.model, job.agent.thinking).thinking,
-            result: { status: "failed" as const, text: "(agent startup failed)", cost: 0, contextTokens: 0, model: job.agent.model, warnings: [] },
-          };
-        }
-
-        const sessionPath = getSessionPath(job.id);
-
-        if (shouldResetContextBeforeRound(job.id, job.agent.model)) {
-          await clearAgentSession(job.id);
-          await emitBus("agent_progress", { agent_id: job.id, context_reset: true, reason: "context_soft_limit" }, roundId, messageId);
-          await tmuxLog(job.id, `[${new Date().toISOString()}] CONTEXT RESET before round`);
-        }
-
-        let result = await runSubagent(job.agent, roundId, messageId, message, message, toolCallId, {
-          sessionPath,
-          modelOverride: job.agent.model,
-        });
-        let usedModel = result.model || job.agent.model;
-        let usedThinking = result.thinkingLevelUsed;
-
-        const terminalFailure = result.status === "failed" || result.status === "timeout" || result.status === "cancelled";
-        if (terminalFailure) {
-          markModelHealth(usedModel, false);
-          const fallbackModel = chooseHealthyFallbackModel(usedModel);
-          if (fallbackModel && fallbackModel !== usedModel) {
-            await emitBus(
-              "agent_progress",
-              { agent_id: job.id, retry: true, retry_reason: result.status, from_model: usedModel, to_model: fallbackModel },
-              roundId,
-              messageId,
-            );
-            await tmuxLog(job.id, `[${new Date().toISOString()}] RETRY model switch ${usedModel || "(unknown)"} -> ${fallbackModel}`);
-
-            if (shouldResetContextBeforeRound(job.id, fallbackModel)) {
-              await clearAgentSession(job.id);
-            }
-
-            result = await runSubagent(job.agent, roundId, `${messageId}-retry1`, message, message, toolCallId, {
-              sessionPath,
-              modelOverride: fallbackModel,
-            });
-            usedModel = result.model || fallbackModel;
-            usedThinking = result.thinkingLevelUsed;
-          }
-        }
-
-        const ok = result.status === "completed" || result.status === "partial";
-        markModelHealth(usedModel, ok);
-
-        // Update status immediately when each agent finishes (before Promise.allSettled gathers)
-        primeModelContextWindow(ctx, usedModel);
-        state!.runtime[job.id].status = result.status as AgentRuntime["status"];
-        state!.runtime[job.id].modelUsed = usedModel;
-        state!.runtime[job.id].thinkingLevelUsed = usedThinking;
-        for (const warning of result.warnings) ctx.ui.notify(warning, "warning");
-        void updatePaneTitle(job.id);
-
-        return { id: job.id, agent: job.agent, usedModel, usedThinking, result };
-      });
+      const settled = await Promise.allSettled(
+        agentJobs.map((job) => dispatchNode(job.agent, roundId, message, toolCallId, semaphore, ctx)),
+      );
 
       clearInterval(widgetTimer);
 

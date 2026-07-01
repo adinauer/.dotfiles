@@ -16,6 +16,8 @@ If you have skills listed here, read and use them when the time is right based o
 These are the areas you champion. They define your lens on every topic.
 {{CONCERNS_BLOCK}}
 
+{{SUBTEAM_BLOCK}}
+
 ## Evidence Standard
 Specific references to conversation log arguments + concrete supporting rationale.
 
