@@ -1,7 +1,7 @@
 {
-  "lastChangelogVersion": "0.80.2",
+  "lastChangelogVersion": "0.80.3",
   "defaultProvider": "anthropic",
-  "defaultModel": "claude-opus-4-8",
+  "defaultModel": "claude-sonnet-5",
   "defaultThinkingLevel": "high",
   "skills": [
     "~/.claude/skills"
@@ -13,7 +13,8 @@
     "anthropic/claude-opus-4-7",
     "openai-codex/gpt-5.5",
     "openai-codex/gpt-5.4",
-    "anthropic/claude-opus-4-8"
+    "anthropic/claude-opus-4-8",
+    "anthropic/claude-sonnet-5"
   ],
   "theme": "dark"
 }
