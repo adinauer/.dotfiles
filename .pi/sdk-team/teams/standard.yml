@@ -62,7 +62,7 @@ scouts:
 members:
   - id: mobile
     name: "Mobile"
-    model: anthropic/claude-sonnet-4-6
+    model: anthropic/claude-sonnet-5
     thinking: medium
     color: "#22C55E"
     temperament: "Mobile-first realist with cross-platform awareness"
@@ -73,7 +73,7 @@ members:
 
   - id: alignment
     name: "SDK Alignment"
-    model: anthropic/claude-sonnet-4-6
+    model: anthropic/claude-sonnet-5
     thinking: medium
     color: "#11C33E"
     temperament: "SDK should be aligned to each other and adhere to specs except for where language / library require diverging"
@@ -106,7 +106,7 @@ members:
 
   - id: guardian
     name: "Guardian"
-    model: anthropic/claude-sonnet-4-6
+    model: anthropic/claude-sonnet-5
     thinking: medium
     color: "#EF4444"
     temperament: "Skeptical and longevity-focused"
@@ -117,7 +117,7 @@ members:
 
   - id: competition
     name: "Competition"
-    model: anthropic/claude-sonnet-4-6
+    model: anthropic/claude-sonnet-5
     thinking: medium
     color: "#D946EF"
     temperament: "Research-driven and competitive-aware"
@@ -128,7 +128,7 @@ members:
 
   - id: customer
     name: "Customer"
-    model: anthropic/claude-opus-4-6
+    model: anthropic/claude-opus-4-8
     thinking: medium
     color: "#06B6D4"
     temperament: "Empathetic and upgrade-aware"
@@ -139,7 +139,7 @@ members:
 
   - id: devils-advocate
     name: "Devil's Advocate"
-    model: anthropic/haiku-4-5
+    model: openai-codex/gpt-5.5
     thinking: medium
     color: "#E11D48"
     temperament: "Constructive contrarian"
