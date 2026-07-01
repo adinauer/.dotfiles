@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+#
+# sq — side-quest command-line util
+#
+# Create an isolated git worktree for a task and (optionally) auto-start a pi
+# session working on it in a new tmux window, without disturbing the current
+# working tree.
+#
+# Usage:
+#   sq <topic-slug> [options]
+#
+# Options:
+#   --ref <ref>      Base ref. A branch name, PR number (#N or N), PR URL, or
+#                    commit SHA. Defaults to the repo's default branch.
+#   --task <text>    Task to seed the spawned pi session with.
+#   --context-file <path>  Markdown brief attached to the new session (pi @file).
+#   --repo <path>    Git repo to base the worktree off (default: cwd).
+#   --no-launch      Only create the worktree; do not spawn a pi session.
+#   --switch         Switch focus to the new tmux window (default: stay).
+#   -h, --help       Show this help.
+#
+# Ref behavior (mirrors the old side-quest skill):
+#   default branch / commit SHA  -> new `side-quest/<topic>` branch
+#   existing branch / PR head    -> checked out directly
+#
+set -euo pipefail
+
+SIDE_QUESTS_ROOT="$HOME/repos/side-quests"
+
+die() { echo "sq: $*" >&2; exit 1; }
+
+usage() { awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit "${1:-0}"; }
+
+TOPIC=""
+REF=""
+TASK=""
+CTXFILE=""
+REPO=""
+LAUNCH=1
+SWITCH=0
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--ref) REF="${2:-}"; shift 2 ;;
+		--task) TASK="${2:-}"; shift 2 ;;
+		--context-file|--context) CTXFILE="${2:-}"; shift 2 ;;
+		--repo) REPO="${2:-}"; shift 2 ;;
+		--no-launch) LAUNCH=0; shift ;;
+		--switch) SWITCH=1; shift ;;
+		-h|--help) usage 0 ;;
+		-*) die "unknown option: $1" ;;
+		*) [ -z "$TOPIC" ] && TOPIC="$1" || die "unexpected argument: $1"; shift ;;
+	esac
+done
+
+[ -n "$TOPIC" ] || die "missing <topic-slug>. See: sq --help"
+
+if [ -n "$CTXFILE" ]; then
+	[ -f "$CTXFILE" ] || die "context file not found: $CTXFILE"
+	[[ "$CTXFILE" = /* ]] || CTXFILE="$PWD/$CTXFILE"
+fi
+
+# Resolve the repo root.
+REPO="${REPO:-$PWD}"
+REPO_ROOT="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)" \
+	|| die "not inside a git repository: $REPO"
+REPO_NAME="$(basename "$REPO_ROOT")"
+
+# Default branch (e.g. main).
+DEFAULT_BRANCH="$(git -C "$REPO_ROOT" symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@')"
+DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
+
+[ -n "$REF" ] || REF="$DEFAULT_BRANCH"
+
+# Classify the ref into a strategy.
+#   STRATEGY=new    -> create side-quest/<topic> branch from $BASE
+#   STRATEGY=branch -> check out $BRANCH directly
+STRATEGY=""
+BRANCH=""
+BASE=""
+REF_LABEL="$REF"
+
+pr_number=""
+if [[ "$REF" =~ ^https?://.*/pull/([0-9]+) ]]; then
+	pr_number="${BASH_REMATCH[1]}"
+elif [[ "$REF" =~ ^#?([0-9]+)$ ]]; then
+	pr_number="${BASH_REMATCH[1]}"
+fi
+
+if [ -n "$pr_number" ]; then
+	command -v gh >/dev/null 2>&1 || die "gh CLI required to resolve PR #$pr_number"
+	BRANCH="$(gh pr view "$pr_number" --repo "$REPO_ROOT" --json headRefName -q '.headRefName' 2>/dev/null)" \
+		|| die "could not resolve PR #$pr_number via gh"
+	[ -n "$BRANCH" ] || die "PR #$pr_number has no head branch"
+	STRATEGY="branch"
+	REF_LABEL="PR #$pr_number ($BRANCH)"
+elif [ "$REF" = "$DEFAULT_BRANCH" ]; then
+	STRATEGY="new"; BASE="$REF"
+elif git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$REF" \
+	|| git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/origin/$REF"; then
+	STRATEGY="branch"; BRANCH="$REF"
+elif git -C "$REPO_ROOT" rev-parse --verify --quiet "${REF}^{commit}" >/dev/null; then
+	STRATEGY="new"; BASE="$REF"
+else
+	die "cannot resolve ref '$REF' (not a branch, PR, or commit in $REPO_NAME)"
+fi
+
+WORKTREE="$SIDE_QUESTS_ROOT/$REPO_NAME/$TOPIC"
+[ -e "$WORKTREE" ] && die "worktree already exists: $WORKTREE (pick another topic or remove it)"
+
+# Create the worktree.
+if [ "$STRATEGY" = "new" ]; then
+	SQ_BRANCH="side-quest/$TOPIC"
+	git -C "$REPO_ROOT" worktree add "$WORKTREE" -b "$SQ_BRANCH" "$BASE" \
+		|| die "failed to create worktree from '$BASE'"
+	CHECKED_OUT="$SQ_BRANCH"
+else
+	git -C "$REPO_ROOT" fetch origin --quiet || true
+	if ! git -C "$REPO_ROOT" worktree add "$WORKTREE" "$BRANCH" 2>/tmp/sq-err; then
+		echo "sq: failed to check out '$BRANCH':" >&2
+		cat /tmp/sq-err >&2
+		echo "" >&2
+		echo "Existing worktrees:" >&2
+		git -C "$REPO_ROOT" worktree list >&2
+		echo "" >&2
+		echo "Remove a stale worktree with: git -C '$REPO_ROOT' worktree remove <path>" >&2
+		exit 1
+	fi
+	CHECKED_OUT="$BRANCH"
+fi
+
+echo "Worktree: $WORKTREE"
+echo "Branch:   $CHECKED_OUT"
+echo "Base ref: $REF_LABEL"
+
+# Build the `pi ...` invocation as a shell-safe string.
+build_pi_cmd() {
+	local parts=(pi) p out=""
+	[ -n "$CTXFILE" ] && parts+=("@$CTXFILE")
+	[ -n "$TASK" ] && parts+=("$TASK")
+	for p in "${parts[@]}"; do out+="$(printf '%q ' "$p")"; done
+	printf '%s' "${out% }"
+}
+
+# Launch a pi session in a new tmux window.
+if [ "$LAUNCH" -eq 0 ]; then
+	printf 'Run:      cd %q && %s\n' "$WORKTREE" "$(build_pi_cmd)"
+	exit 0
+fi
+
+if [ -z "${TMUX:-}" ]; then
+	echo ""
+	echo "Not inside tmux — start the side quest manually:"
+	printf '  cd %q && %s\n' "$WORKTREE" "$(build_pi_cmd)"
+	exit 0
+fi
+
+LAUNCH_CMD="$(build_pi_cmd)"
+WINDOW="sq-$TOPIC"
+if [ "$SWITCH" -eq 1 ]; then
+	TMUX_ARGS=(new-window -c "$WORKTREE" -n "$WINDOW" "$LAUNCH_CMD")
+else
+	TMUX_ARGS=(new-window -d -c "$WORKTREE" -n "$WINDOW" "$LAUNCH_CMD")
+fi
+
+tmux "${TMUX_ARGS[@]}" || die "failed to open tmux window"
+echo "Launched: tmux window \"$WINDOW\"${TASK:+ working on the task}"

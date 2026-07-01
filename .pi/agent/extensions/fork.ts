@@ -42,7 +42,7 @@ export default function (pi: ExtensionAPI) {
 					"The `cd` is required — sessions are scoped to the project directory.",
 				].join("\n"),
 				display: true,
-			});
+			}, { deliverAs: "followUp" });
 			ctx.ui.notify(`Session ID: ${session.id}`, "info");
 		},
 	});
