@@ -35,7 +35,7 @@ members:
     subteam:
       - id: guardian-security
         name: "Guardian: Security"
-        model: openai-codex/gpt-5.5
+        model: anthropic/claude-fable-5
         thinking: high
         color: "#B91C1C"
         temperament: "Paranoid and exhaustive"
