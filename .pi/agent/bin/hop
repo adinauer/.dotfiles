@@ -9,6 +9,7 @@ RESEARCH_EXTENSION="$HOME/.pi/extensions/research-mode"
 PI_BIN="pi"
 TEAM_ENV_VAR="PI_SDK_TEAM"
 MEMO_TARGET_ENV_VAR="PI_SDK_TEAM_MEMO_TARGET"
+REVIEW_TARGET_ENV_VAR="PI_SDK_TEAM_REVIEW_TARGET"
 BRAVE_API_KEY_VALUE=""
 
 TOPIC=""
@@ -652,7 +653,8 @@ I need to come up with a $plan_name (place it next to research.md at $plan_path)
         if [[ -n "$REVIEW_ID_PREFIX" ]]; then
           review_prompt+=$'\n\n'"Assign every finding a stable id of the form ${REVIEW_ID_PREFIX}001, ${REVIEW_ID_PREFIX}002, ... (zero-padded to three digits, numbered in the order they appear in the review). The id must be visible in the finding heading so it can be referenced later during fix sessions."
         fi
-        cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review $review_prompt")
+        env_args+=("$REVIEW_TARGET_ENV_VAR=$review_prompt")
+        cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review")
       else
         local topic_dir research_path memo_path plan_path review_name prompt context_files memo_context plan_context review_intro review_task
         topic_dir="$FEATURES_DIR/$TOPIC"
@@ -714,8 +716,8 @@ Task:
 $review_task $plan_context Initial research is available in research.md. $memo_context
 
 Assign every finding a stable id of the form ${review_id_prefix}001, ${review_id_prefix}002, ... (zero-padded to three digits, numbered in the order they appear in the review). The id must be visible in the finding heading so it can be referenced later during fix sessions."
-        env_args+=("$MEMO_TARGET_ENV_VAR=$review_path")
-        cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review $prompt")
+        env_args+=("$MEMO_TARGET_ENV_VAR=$review_path" "$REVIEW_TARGET_ENV_VAR=$prompt")
+        cmd+=(-e "$SDK_TEAM_EXTENSION" "/team-review")
       fi
       ;;
 

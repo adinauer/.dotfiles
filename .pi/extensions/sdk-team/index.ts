@@ -106,6 +106,7 @@ type DeliberationState = {
 
 const TEAM_ENV_VAR = "PI_SDK_TEAM";
 const MEMO_COPY_TARGET_ENV_VAR = "PI_SDK_TEAM_MEMO_TARGET";
+const REVIEW_TARGET_ENV_VAR = "PI_SDK_TEAM_REVIEW_TARGET";
 
 function expandHome(p: string): string {
   if (p === "~") return os.homedir();
@@ -285,7 +286,7 @@ function getInitialTeamSelection(cfg: Config): { name: string; source: "env" | "
 }
 
 function parseTeamReviewArgs(rawArgs: string): { teamName: string; prInput: string } {
-  let prInput = rawArgs.trim();
+  let prInput = rawArgs.trim() || process.env[REVIEW_TARGET_ENV_VAR]?.trim() || "";
   let teamName = process.env[TEAM_ENV_VAR]?.trim() || "pr-review";
 
   const teamFlag = prInput.match(/(?:^|\s)--team(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))\s*/);
@@ -294,6 +295,7 @@ function parseTeamReviewArgs(rawArgs: string): { teamName: string; prInput: stri
     const flagStart = teamFlag.index ?? 0;
     prInput = `${prInput.slice(0, flagStart)} ${prInput.slice(flagStart + teamFlag[0].length)}`.trim();
   }
+  if (!prInput) prInput = process.env[REVIEW_TARGET_ENV_VAR]?.trim() || "";
 
   return { teamName, prInput };
 }

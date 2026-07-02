@@ -397,10 +397,16 @@ async function commandForSelectedTopic(step: HopStep, options: Pick<ParsedStepAr
 	return buildHopCommand(selectedTopic.topic, step, options);
 }
 
+function shellQuote(value: string): string {
+	return `'${value.replace(/'/g, `'"'"'`)}'`;
+}
+
 async function launchInTmux(pi: ExtensionAPI, ctx: ExtensionCommandContext, command: string, noTopic = false): Promise<boolean> {
 	if (!process.env.TMUX) return false;
 	const title = noTopic ? "hop: no-topic" : selectedTopic ? `hop: ${selectedTopic.topic}`.slice(0, 60) : "hop";
-	const result = await pi.exec("tmux", ["new-window", "-c", ctx.cwd, "-n", title, command], { timeout: 3000 });
+	const scriptPath = path.join(os.tmpdir(), `hop-${Date.now()}-${Math.random().toString(36).slice(2)}.sh`);
+	await fs.writeFile(scriptPath, `#!/usr/bin/env bash\nset -euo pipefail\ncd ${shellQuote(ctx.cwd)}\n${command}\n`, { mode: 0o700 });
+	const result = await pi.exec("tmux", ["new-window", "-c", ctx.cwd, "-n", title, `bash ${shellQuote(scriptPath)}`], { timeout: 3000 });
 	return result.code === 0;
 }
 

@@ -47,7 +47,7 @@ Common actions:
 
 Do not silently launch expensive workflows. Prefer `action=command` first, show the command, and ask the user before launching team review. After the user confirms, launch the returned command in a new tmux window with `tmux new-window` rather than sending `/topic review` back into the current pi session.
 
-`reviewFile` is the output report path, not an input/context file. If the user gives extra review angles or instructions, include them directly in `reviewTarget` as multiline text after the PR URL. Do not create a temporary markdown file and pass it as `reviewFile` unless the user explicitly wants the final report written there.
+`reviewFile` is the output report path, not an input/context file. If the user gives extra review angles or instructions, include them directly in `reviewTarget` as multiline text after the PR URL. Do not create a temporary markdown file and pass it as `reviewFile` unless the user explicitly wants the final report written there. Hop passes `reviewTarget` to sdk-team as `PI_SDK_TEAM_REVIEW_TARGET` so `/team-review` can start even when the slash-command argument is empty.
 
 ## Hop CLI
 
@@ -77,7 +77,7 @@ Missing optional context files such as `memo.md` or `plan.md` fail in non-intera
   tmux new-window -c "$PWD" -n "review: <topic>" '<hop command from hop_topic>'
   ```
 
-- For commands containing newlines, nested quotes, apostrophes, parentheses, or other shell-sensitive text, do not inline the command inside `tmux new-window`. Write a temporary launcher script and run that script from tmux:
+- The `/topic review` command writes a temporary launcher script for tmux automatically. If launching manually, use the same pattern for commands containing newlines, nested quotes, apostrophes, parentheses, or other shell-sensitive text instead of inlining the command inside `tmux new-window`:
 
   ```bash
   launcher="$(mktemp /tmp/hop-review.XXXXXX.sh)"
