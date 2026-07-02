@@ -298,6 +298,7 @@ type ParsedStepArgs = {
 	reviewTarget?: string;
 	reviewFile?: string;
 	reviewIdPrefix?: string;
+	team?: string;
 };
 
 function parseStepArgs(args: string): ParsedStepArgs {
@@ -309,6 +310,7 @@ function parseStepArgs(args: string): ParsedStepArgs {
 	let reviewTarget: string | undefined;
 	let reviewFile: string | undefined;
 	let reviewIdPrefix: string | undefined;
+	let team: string | undefined;
 
 	for (let i = 0; i < parts.length; i++) {
 		const part = parts[i]!;
@@ -348,18 +350,27 @@ function parseStepArgs(args: string): ParsedStepArgs {
 			reviewIdPrefix = part.slice("--review-id-prefix=".length);
 			continue;
 		}
+		if (part === "--team") {
+			team = parts[++i];
+			continue;
+		}
+		if (part.startsWith("--team=")) {
+			team = part.slice("--team=".length);
+			continue;
+		}
 		if (!step) step = canonicalizeStep(part);
 	}
-	return { step, allowMissingContext, yes, noTopic, reviewTarget, reviewFile, reviewIdPrefix };
+	return { step, allowMissingContext, yes, noTopic, reviewTarget, reviewFile, reviewIdPrefix, team };
 }
 
-async function buildHopCommand(topic: string | undefined, step: HopStep, options: Pick<ParsedStepArgs, "allowMissingContext" | "noTopic" | "reviewTarget" | "reviewFile" | "reviewIdPrefix">): Promise<string> {
+async function buildHopCommand(topic: string | undefined, step: HopStep, options: Pick<ParsedStepArgs, "allowMissingContext" | "noTopic" | "reviewTarget" | "reviewFile" | "reviewIdPrefix" | "team">): Promise<string> {
 	const cfg = await loadConfig();
 	const args = options.noTopic ? ["--no-topic", "--step", step, "--dry-run"] : ["--topic", topic || "", "--step", step, "--dry-run"];
 	if (options.allowMissingContext) args.push("--allow-missing-context");
 	if (options.reviewTarget) args.push("--review-target", options.reviewTarget);
 	if (options.reviewFile) args.push("--review-file", options.reviewFile);
 	if (options.reviewIdPrefix) args.push("--review-id-prefix", options.reviewIdPrefix);
+	if (options.team) args.push("--team", options.team);
 	const result = await runHop(cfg.hopBin, args);
 	if (result.code !== 0) {
 		throw new Error((result.stderr || result.stdout || `hop exited ${result.code}`).trim());
@@ -380,7 +391,7 @@ async function runHop(hopBin: string, args: string[]): Promise<{ code: number; s
 	});
 }
 
-async function commandForSelectedTopic(step: HopStep, options: Pick<ParsedStepArgs, "allowMissingContext" | "noTopic" | "reviewTarget" | "reviewFile" | "reviewIdPrefix">): Promise<string> {
+async function commandForSelectedTopic(step: HopStep, options: Pick<ParsedStepArgs, "allowMissingContext" | "noTopic" | "reviewTarget" | "reviewFile" | "reviewIdPrefix" | "team">): Promise<string> {
 	if (options.noTopic) return buildHopCommand(undefined, step, options);
 	if (!selectedTopic) throw new Error("No hop topic selected. Run /topic first.");
 	return buildHopCommand(selectedTopic.topic, step, options);
@@ -418,7 +429,7 @@ async function runTopicCommand(pi: ExtensionAPI, args: string, ctx: ExtensionCom
 	const tail = rest.join(" ");
 
 	if (command === "help") {
-		showCommand(pi, ctx, "Usage: /topic [status|clear|current|list [--plain]|select|command <step>|review|plan|implement|fix]\nAd-hoc review: /topic review --no-topic --review-target <pr-or-url>");
+		showCommand(pi, ctx, "Usage: /topic [status|clear|current|list [--plain]|select|command <step>|review|plan|implement|fix]\nExtensive review: /topic review --team pr-review-extensive --review-target <pr-or-url>\nAd-hoc review: /topic review --no-topic --review-target <pr-or-url>");
 		return;
 	}
 
@@ -532,6 +543,7 @@ export default function hop(pi: ExtensionAPI) {
 			"Use hop_topic action=command to dry-run hop steps before asking the user to launch them.",
 			"After the user confirms launch, run the returned command in a new tmux window; do not self-invoke /topic review with execute_command.",
 			"Use noTopic=true with reviewTarget for ad-hoc PR reviews without topic files.",
+			"Use team=pr-review-extensive for critical PR reviews that should run the extensive sdk-team review board.",
 		],
 		parameters: Type.Object({
 			action: Type.String({ description: "status, list, set, current, select, or command" }),
@@ -542,6 +554,7 @@ export default function hop(pi: ExtensionAPI) {
 			reviewTarget: Type.Optional(Type.String({ description: "Pass --review-target to hop dry-run" })),
 			reviewFile: Type.Optional(Type.String({ description: "Pass --review-file to hop dry-run" })),
 			reviewIdPrefix: Type.Optional(Type.String({ description: "Pass --review-id-prefix to hop dry-run" })),
+			team: Type.Optional(Type.String({ description: "Pass --team to hop dry-run; use pr-review-extensive for critical team-review runs" })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const action = String(params.action || "status");
@@ -584,6 +597,7 @@ export default function hop(pi: ExtensionAPI) {
 					reviewTarget: params.reviewTarget as string | undefined,
 					reviewFile: params.reviewFile as string | undefined,
 					reviewIdPrefix: params.reviewIdPrefix as string | undefined,
+					team: params.team as string | undefined,
 				});
 				return { content: [{ type: "text", text: command }], details: { command, topic, step, noTopic } };
 			}

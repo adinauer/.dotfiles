@@ -78,7 +78,7 @@ Options:
   --topic <name>        Feature topic name under the features directory
   --no-topic            Run without feature topic context; only supported for team-review
   --step <step>         Step name or number: research, team-discussion, plan, implement, team-review, fix
-  --team <name>         SDK team to use for team-discussion
+  --team <name>         SDK team to use for team-discussion or team-review
   --focus <text>        Implementation focus, for example "PR 2"
   --review-target <text>
                         Team-review target/instructions; skips asking which PR to review
@@ -634,6 +634,9 @@ I need to come up with a $plan_name (place it next to research.md at $plan_path)
 
     team-review)
       local review_path review_prompt
+      if [[ -n "$TEAM" ]]; then
+        env_args+=("$TEAM_ENV_VAR=$TEAM")
+      fi
       if [[ "$NO_TOPIC" == "true" ]]; then
         [[ -n "$REVIEW_TARGET" ]] || die "--review-target is required with --no-topic"
         review_prompt="$REVIEW_TARGET"

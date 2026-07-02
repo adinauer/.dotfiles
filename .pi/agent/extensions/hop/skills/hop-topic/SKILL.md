@@ -18,7 +18,9 @@ The global `hop` extension provides `/topic` and `/hop` commands in pi for selec
 - `/topic select` — alias for the fuzzy-search topic selector.
 - `/topic command <step> [--allow-missing-context]` — dry-run hop and copy the exact command into the editor.
 - `/topic command team-review --no-topic --review-target <pr-or-url>` — dry-run an ad-hoc PR review without topic context.
+- `/topic command team-review --team pr-review-extensive --review-target <pr-or-url>` — dry-run a critical PR review with the extensive sdk-team review board.
 - `/topic review [--allow-missing-context]` — prepare and, after confirmation, launch a hop team-review session in a new tmux window when possible.
+- `/topic review --team pr-review-extensive --review-target <pr-or-url>` — launch a critical PR review with the extensive sdk-team review board.
 - `/topic review --no-topic --review-target <pr-or-url>` — launch an ad-hoc PR review without topic context.
 
 Important for agents: do **not** self-invoke `/topic review` with `execute_command`. Pi may already be processing the current turn, and self-invocation can fail with `Agent is already processing`. When launching on the user's behalf, always build the hop command first, then launch it in a separate tmux window yourself.
@@ -37,6 +39,7 @@ Common actions:
 - `hop_topic({"action":"set","topic":"..."})`
 - `hop_topic({"action":"current"})`
 - `hop_topic({"action":"command","step":"team-review","allowMissingContext":false})`
+- `hop_topic({"action":"command","step":"team-review","team":"pr-review-extensive","reviewTarget":"https://github.com/getsentry/sentry-java/pull/123"})`
 - `hop_topic({"action":"command","step":"team-review","noTopic":true,"reviewTarget":"https://github.com/getsentry/sentry-java/pull/123"})`
 
 Do not silently launch expensive workflows. Prefer `action=command` first, show the command, and ask the user before launching team review. After the user confirms, launch the returned command in a new tmux window with `tmux new-window` rather than sending `/topic review` back into the current pi session.
@@ -48,7 +51,8 @@ The extension delegates command construction to the `hop` CLI. Useful direct com
 ```bash
 hop --topic "<topic>" --step team-review --dry-run
 hop --topic "<topic>" --step team-review --dry-run --allow-missing-context
-hop --no-topic --step team-review --review-target "https://github.com/getsentry/sentry-java/pull/123" --dry-run
+hop --topic "<topic>" --step team-review --team pr-review-extensive --review-target "https://github.com/getsentry/sentry-java/pull/123" --dry-run
+hop --no-topic --step team-review --team pr-review-extensive --review-target "https://github.com/getsentry/sentry-java/pull/123" --dry-run
 ```
 
 Use `--no-topic` for ad-hoc PR reviews without feature topic files. It is only supported for `team-review` and requires `--review-target`.
@@ -59,7 +63,7 @@ Missing optional context files such as `memo.md` or `plan.md` fail in non-intera
 
 - If the user asks to select a topic, use `/topic` or `hop_topic action=select`.
 - If the user asks what topic is active, use `hop_topic action=status`.
-- If the user asks to start a team review, first ensure a topic is selected, then use `hop_topic action=command step=team-review` to get the exact command. Do not use `execute_command` to self-invoke `/topic review`.
+- If the user asks to start a team review, first ensure a topic is selected, then use `hop_topic action=command step=team-review` to get the exact command. If they ask for an extensive, critical, or exhaustive review, pass `team=pr-review-extensive`. Do not use `execute_command` to self-invoke `/topic review`.
 - After the user confirms launch, always run the hop command in a new tmux window, for example:
 
   ```bash

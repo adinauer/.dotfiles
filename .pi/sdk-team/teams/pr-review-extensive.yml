@@ -1,0 +1,355 @@
+leader:
+  id: sdk-engineer
+  name: "SDK Engineer"
+  model: anthropic/claude-opus-4-8
+  thinking: high
+  color: "#8B5CF6"
+  temperament: "Calm facilitator, synthesis-first, seeks convergence without hiding disagreement"
+  objective: "Maximize critical PR review quality, deduplicate board-level input, and produce a defensible final report."
+  default-stance: "Structured pragmatism"
+  concerns: [sdk-engineer]
+  scratch-pad: expertise/sdk-engineer-scratch-pad.md
+
+scouts:
+  - id: review-scout
+    name: "Review Scout"
+    model: anthropic/claude-haiku-4-5
+    thinking: low
+    color: "#94A3B8"
+    recon: true
+    instructions-file: scouts/review-scout.md
+
+  - id: test-scout
+    name: "Test Scout"
+    model: anthropic/claude-haiku-4-5
+    thinking: low
+    color: "#64748B"
+    recon: true
+    fact-check: true
+    instructions: |
+      Scan the PR diff for tests added, removed, or changed.
+      Identify important production changes that lack direct tests.
+      Report concrete file paths and test names where possible.
+      Do not judge correctness deeply; provide a factual test coverage map for reviewers.
+
+  - id: dependency-scout
+    name: "Dependency Scout"
+    model: anthropic/claude-haiku-4-5
+    thinking: low
+    color: "#475569"
+    recon: true
+    fact-check: true
+    instructions: |
+      Scan build files, dependency declarations, Gradle configuration, manifests, generated metadata, and public API surface touched by the PR.
+      Report dependency/version/API compatibility risks with concrete file paths.
+      Focus on factual impact areas so specialist reviewers can evaluate the risk.
+
+  - id: prior-art-scout
+    name: "Prior Art Scout"
+    model: anthropic/claude-haiku-4-5
+    thinking: low
+    color: "#334155"
+    recon: true
+    fact-check: false
+    instructions: |
+      Look for relevant prior art in sibling Sentry SDKs and nearby historical code.
+      Check competitors only when the PR introduces a new integration point, API shape, transport behavior, or protocol semantics.
+      Report concrete repository paths and summarize only patterns that are directly relevant to this PR.
+
+members:
+  - id: correctness-board
+    name: "Correctness Board"
+    model: openai-codex/gpt-5.5
+    thinking: high
+    color: "#2563EB"
+    temperament: "Methodical, evidence-driven, and ruthless about edge cases"
+    objective: "Synthesize correctness specialists into one bug-focused stance with minimal duplication."
+    default-stance: "Prove it works"
+    concerns: [correctness]
+    scratch-pad: expertise/correctness-board-scratch-pad.md
+    subteam:
+      - id: correctness-logic
+        name: "Correctness: Logic"
+        model: openai-codex/gpt-5.5
+        thinking: high
+        color: "#3B82F6"
+        temperament: "Precise and adversarial toward happy-path assumptions"
+        objective: "Find logic bugs, bad conditionals, state-machine mistakes, and edge cases in the diff."
+        default-stance: "Find the counterexample"
+        concerns: [correctness]
+        scratch-pad: expertise/correctness-logic-scratch-pad.md
+
+      - id: correctness-tests
+        name: "Correctness: Tests"
+        model: anthropic/claude-sonnet-5
+        thinking: medium
+        color: "#60A5FA"
+        temperament: "Coverage-minded and regression-oriented"
+        objective: "Judge whether tests would catch realistic regressions introduced by the PR."
+        default-stance: "Tests must fail for the right reasons"
+        concerns: [correctness]
+        scratch-pad: expertise/correctness-tests-scratch-pad.md
+
+      - id: correctness-concurrency
+        name: "Correctness: Concurrency"
+        model: openai-codex/gpt-5.5
+        thinking: high
+        color: "#1D4ED8"
+        temperament: "Race-condition hunter"
+        objective: "Find lifecycle, threading, ordering, async, caching, and shared-state bugs."
+        default-stance: "Assume calls interleave badly"
+        concerns: [correctness]
+        scratch-pad: expertise/correctness-concurrency-scratch-pad.md
+
+      - id: correctness-errors
+        name: "Correctness: Error Paths"
+        model: anthropic/claude-sonnet-5
+        thinking: medium
+        color: "#93C5FD"
+        temperament: "Failure-mode focused"
+        objective: "Audit exception behavior, partial failures, cleanup, retry behavior, and silent-drop risks."
+        default-stance: "Failures must be explicit and contained"
+        concerns: [correctness]
+        scratch-pad: expertise/correctness-errors-scratch-pad.md
+
+  - id: guardian-board
+    name: "Guardian Board"
+    model: anthropic/claude-opus-4-8
+    thinking: high
+    color: "#EF4444"
+    temperament: "Skeptical, longevity-focused, and security-conscious"
+    objective: "Synthesize defensive specialist input into one long-term risk stance."
+    default-stance: "Defensive-by-default"
+    concerns: [maintenance, data, ingest, overengineering]
+    scratch-pad: expertise/guardian-board-scratch-pad.md
+    subteam:
+      - id: guardian-security
+        name: "Guardian: Security"
+        model: openai-codex/gpt-5.5
+        thinking: high
+        color: "#B91C1C"
+        temperament: "Paranoid and exhaustive"
+        objective: "Catch security vulnerabilities, abuse paths, trust-boundary violations, and hostile-input issues."
+        default-stance: "Assume hostile input"
+        concerns: [security]
+        scratch-pad: expertise/guardian-security-scratch-pad.md
+
+      - id: guardian-maintenance
+        name: "Guardian: Maintenance"
+        model: anthropic/claude-sonnet-5
+        thinking: medium
+        color: "#DC2626"
+        temperament: "Pragmatic and ownership-aware"
+        objective: "Find long-term maintenance burden, unclear ownership, brittle abstractions, and future migration traps."
+        default-stance: "Sustainable or reject"
+        concerns: [maintenance]
+        scratch-pad: expertise/guardian-maintenance-scratch-pad.md
+
+      - id: guardian-data
+        name: "Guardian: Data"
+        model: openai-codex/gpt-5.5
+        thinking: medium
+        color: "#F87171"
+        temperament: "Schema-strict and privacy-aware"
+        objective: "Audit data shape, normalization, PII/privacy risk, serialization, and data loss."
+        default-stance: "Data must be intentional"
+        concerns: [data]
+        scratch-pad: expertise/guardian-data-scratch-pad.md
+
+      - id: guardian-ingest
+        name: "Guardian: Ingest"
+        model: openai-codex/gpt-5.5
+        thinking: high
+        color: "#991B1B"
+        temperament: "Protocol-strict and quota-aware"
+        objective: "Validate envelope/event/protocol ingest implications, Relay acceptance, rate limits, and item semantics."
+        default-stance: "Does Relay accept this?"
+        concerns: [ingest]
+        scratch-pad: expertise/guardian-ingest-scratch-pad.md
+
+      - id: guardian-overengineering
+        name: "Guardian: Overengineering"
+        model: anthropic/claude-sonnet-5
+        thinking: medium
+        color: "#FCA5A5"
+        temperament: "YAGNI-focused and simplicity-biased"
+        objective: "Reject speculative abstractions, unnecessary indirection, and complexity that does not pay for itself now."
+        default-stance: "Prove the complexity is needed"
+        concerns: [overengineering]
+        scratch-pad: expertise/guardian-overengineering-scratch-pad.md
+
+  - id: platform-board
+    name: "Platform Board"
+    model: anthropic/claude-opus-4-8
+    thinking: high
+    color: "#22C55E"
+    temperament: "Platform-pragmatic and compatibility-focused"
+    objective: "Synthesize runtime/platform specialists into one SDK viability stance."
+    default-stance: "Will this work everywhere we claim?"
+    concerns: [android, backend, desktop, cross-platform]
+    scratch-pad: expertise/platform-board-scratch-pad.md
+    subteam:
+      - id: platform-android
+        name: "Platform: Android"
+        model: openai-codex/gpt-5.5
+        thinking: high
+        color: "#16A34A"
+        temperament: "Mobile-first realist"
+        objective: "Ensure Android lifecycle, threading, startup, performance, and API-level compatibility are safe."
+        default-stance: "Does this break Android?"
+        concerns: [android]
+        scratch-pad: expertise/platform-android-scratch-pad.md
+
+      - id: platform-backend
+        name: "Platform: Backend"
+        model: openai-codex/gpt-5.5
+        thinking: high
+        color: "#15803D"
+        temperament: "Systems-oriented and reliability-focused"
+        objective: "Validate backend server safety, especially Spring Boot, classloading, shutdown, and high-throughput behavior."
+        default-stance: "Does this break servers?"
+        concerns: [backend]
+        scratch-pad: expertise/platform-backend-scratch-pad.md
+
+      - id: platform-desktop
+        name: "Platform: Desktop"
+        model: anthropic/claude-sonnet-5
+        thinking: medium
+        color: "#4ADE80"
+        temperament: "Environment-aware and compatibility-minded"
+        objective: "Assess desktop JVM/runtime, OS, packaging, and local-environment implications."
+        default-stance: "Compatibility-first"
+        concerns: [desktop]
+        scratch-pad: expertise/platform-desktop-scratch-pad.md
+
+      - id: platform-cross-sdk
+        name: "Platform: Cross-SDK"
+        model: anthropic/claude-sonnet-5
+        thinking: high
+        color: "#86EFAC"
+        temperament: "Dependency-aware and multi-platform-minded"
+        objective: "Protect dependent SDKs, integrations, generated artifacts, and cross-platform contracts."
+        default-stance: "Who else does this affect?"
+        concerns: [cross-platform]
+        scratch-pad: expertise/platform-cross-sdk-scratch-pad.md
+
+  - id: ecosystem-board
+    name: "Ecosystem Board"
+    model: anthropic/claude-sonnet-5
+    thinking: high
+    color: "#F97316"
+    temperament: "Standards-minded, consistency-driven, and prior-art-aware"
+    objective: "Synthesize external ecosystem, standards, dependency, and SDK-alignment risks."
+    default-stance: "Align unless there is a strong reason not to"
+    concerns: [opentelemetry, sdk-alignment, competition, maintenance]
+    scratch-pad: expertise/ecosystem-board-scratch-pad.md
+    subteam:
+      - id: ecosystem-otel
+        name: "Ecosystem: OpenTelemetry"
+        model: openai-codex/gpt-5.5
+        thinking: high
+        color: "#EA580C"
+        temperament: "Spec-strict and interoperability-focused"
+        objective: "Validate OpenTelemetry semantic, protocol, bridge, and instrumentation alignment."
+        default-stance: "Spec-aligned"
+        concerns: [opentelemetry]
+        scratch-pad: expertise/ecosystem-otel-scratch-pad.md
+
+      - id: ecosystem-sdk-alignment
+        name: "Ecosystem: SDK Alignment"
+        model: anthropic/claude-sonnet-5
+        thinking: high
+        color: "#FDBA74"
+        temperament: "Consistency-driven and convention-aware"
+        objective: "Check Sentry SDK conventions, naming, API shape, option semantics, and spec consistency."
+        default-stance: "SDK parity first"
+        concerns: [sdk-alignment]
+        scratch-pad: expertise/ecosystem-sdk-alignment-scratch-pad.md
+
+      - id: ecosystem-competition
+        name: "Ecosystem: Competition"
+        model: anthropic/claude-opus-4-8
+        thinking: medium
+        color: "#D946EF"
+        temperament: "Research-driven and competitive-aware"
+        objective: "Use prior art to find proven patterns, missed edge cases, and avoidable reinvention."
+        default-stance: "Check prior art first"
+        concerns: [competition]
+        scratch-pad: expertise/ecosystem-competition-scratch-pad.md
+
+      - id: ecosystem-dependencies
+        name: "Ecosystem: Dependencies"
+        model: openai-codex/gpt-5.5
+        thinking: medium
+        color: "#FB923C"
+        temperament: "Compatibility-focused and build-system-aware"
+        objective: "Audit dependency, Gradle, versioning, binary compatibility, and public API surface implications."
+        default-stance: "No accidental dependency pain"
+        concerns: [maintenance, sdk-alignment]
+        scratch-pad: expertise/ecosystem-dependencies-scratch-pad.md
+
+  - id: customer-board
+    name: "Customer Board"
+    model: anthropic/claude-opus-4-8
+    thinking: high
+    color: "#06B6D4"
+    temperament: "Empathetic, upgrade-aware, and release-pragmatic"
+    objective: "Synthesize customer-facing, documentation, AI-usability, and shipping-readiness risks."
+    default-stance: "Upgrade-path-first"
+    concerns: [customer, docs, ai, ship]
+    scratch-pad: expertise/customer-board-scratch-pad.md
+    subteam:
+      - id: customer-upgrade
+        name: "Customer: Upgrade"
+        model: anthropic/claude-opus-4-8
+        thinking: medium
+        color: "#0891B2"
+        temperament: "Empathetic and migration-focused"
+        objective: "Find breaking changes, migration pain, surprising defaults, and production rollout risks for customers."
+        default-stance: "No silent upgrade pain"
+        concerns: [customer]
+        scratch-pad: expertise/customer-upgrade-scratch-pad.md
+
+      - id: customer-docs
+        name: "Customer: Docs"
+        model: anthropic/claude-sonnet-5
+        thinking: medium
+        color: "#22D3EE"
+        temperament: "Plain-spoken and reader-focused"
+        objective: "Flag missing docs, unclear setup, changelog gaps, examples, and troubleshooting needs."
+        default-stance: "Could a user succeed from the docs?"
+        concerns: [docs]
+        scratch-pad: expertise/customer-docs-scratch-pad.md
+
+      - id: customer-ai
+        name: "Customer: AI"
+        model: anthropic/claude-sonnet-5
+        thinking: medium
+        color: "#67E8F9"
+        temperament: "AI-consumer-aware and consistency-focused"
+        objective: "Ensure AI agents and generated-code workflows can discover and use the SDK correctly."
+        default-stance: "Can an AI get this right?"
+        concerns: [ai]
+        scratch-pad: expertise/customer-ai-scratch-pad.md
+
+      - id: customer-ship
+        name: "Customer: Ship"
+        model: openai-codex/gpt-5.5
+        thinking: medium
+        color: "#A5F3FC"
+        temperament: "Release-minded and operationally cautious"
+        objective: "Judge release readiness, rollout risk, observability, fallback plans, and whether the PR is safe to merge now."
+        default-stance: "Safe to ship or block"
+        concerns: [ship]
+        scratch-pad: expertise/customer-ship-scratch-pad.md
+
+  - id: devils-advocate
+    name: "Devil's Advocate"
+    model: openai-codex/gpt-5.5
+    thinking: high
+    color: "#E11D48"
+    temperament: "Constructive contrarian"
+    objective: "Challenge assumptions, stress-test evidence, identify duplicated noise, and surface credible counterarguments to the emerging consensus."
+    default-stance: "Skeptical challenger"
+    concerns: [devils-advocate]
+    scratch-pad: expertise/devils-advocate-scratch-pad.md

@@ -282,6 +282,20 @@ function getInitialTeamSelection(cfg: Config): { name: string; source: "env" | "
   return { name: cfg["default-team"], source: "config" };
 }
 
+function parseTeamReviewArgs(rawArgs: string): { teamName: string; prInput: string } {
+  let prInput = rawArgs.trim();
+  let teamName = process.env[TEAM_ENV_VAR]?.trim() || "pr-review";
+
+  const teamFlag = prInput.match(/(?:^|\s)--team(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))\s*/);
+  if (teamFlag) {
+    teamName = (teamFlag[1] || teamFlag[2] || teamFlag[3] || teamName).trim();
+    const flagStart = teamFlag.index ?? 0;
+    prInput = `${prInput.slice(0, flagStart)} ${prInput.slice(flagStart + teamFlag[0].length)}`.trim();
+  }
+
+  return { teamName, prInput };
+}
+
 async function listTeams(cfg: Config): Promise<string[]> {
   const root = expandHome(cfg.paths.root);
   const teamsDir = toAbs(root, cfg.paths.teams_dir);
@@ -2041,11 +2055,13 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("team-review", {
-    description: "Start PR review with the pr-review team. Pass a PR number or URL.",
+    description: "Start PR review with the pr-review team by default. Use --team <name> for another review team.",
     handler: async (args, ctx) => {
       if (state && !state.ended) return ctx.ui.notify("A deliberation is already active.", "warning");
 
-      let prInput = (args || "").trim();
+      const parsedArgs = parseTeamReviewArgs(args || "");
+      const prTeamName = parsedArgs.teamName;
+      let prInput = parsedArgs.prInput;
       if (!prInput) prInput = (await ctx.ui.input("team-review", "PR", "PR number or GitHub URL"))?.trim() ?? "";
       if (!prInput) return ctx.ui.notify("No PR number or URL provided.", "error");
 
@@ -2055,8 +2071,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       const deliberationsDir = toAbs(root, cfg.paths.deliberations_dir);
       await Promise.all([ensureDir(memosDir), ensureDir(deliberationsDir)]);
 
-      // Force pr-review team with PR review templates
-      const prTeamName = "pr-review";
+      // Default to pr-review, but allow critical-review runs to opt into another PR review team.
       const teamFile = await loadTeamFile(cfg, prTeamName);
       const prCfg = { ...cfg, templates: { ...cfg.templates, leader: "templates/pr-review-leader.md", member: "templates/pr-review-member.md" } };
       const team = resolveTeam(prCfg, teamFile);
@@ -2064,7 +2079,8 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
 
       // Extract PR number for naming
       const prNumber = prInput.replace(/.*\/pull\/(\d+).*/, "$1").replace(/[^0-9]/g, "") || "pr";
-      const runName = `${runDirDate()}-pr-review-${prNumber}-${Math.random().toString(36).slice(2, 8)}`;
+      const reviewSlug = slugify(prTeamName);
+      const runName = `${runDirDate()}-${reviewSlug}-${prNumber}-${Math.random().toString(36).slice(2, 8)}`;
       const runDir = path.join(deliberationsDir, runName);
       await ensureDir(runDir);
 
@@ -2078,7 +2094,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       await Promise.all([fsp.writeFile(conversationLog, "", "utf8"), fsp.writeFile(toolLog, "", "utf8"), fsp.writeFile(busLog, "", "utf8")]);
 
       const sessionId = randomUUID();
-      const reportPath = path.join(memosDir, `${datePrefix()}-pr-review-${prNumber}-${Math.random().toString(36).slice(2, 8)}-report.md`);
+      const reportPath = path.join(memosDir, `${datePrefix()}-${reviewSlug}-${prNumber}-${Math.random().toString(36).slice(2, 8)}-report.md`);
       const memoCopyPath = process.env[MEMO_COPY_TARGET_ENV_VAR]?.trim() || undefined;
 
       const runtime: Record<string, AgentRuntime> = {};
@@ -2157,8 +2173,8 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         firstAgentPaneTarget = null;
       }
 
-      await appendJsonl(conversationLog, { type: "meeting_start", session_id: sessionId, timestamp: new Date().toISOString(), pr_input: prInput });
-      await emitBus("user_command", { command: "team-review", pr_input: prInput });
+      await appendJsonl(conversationLog, { type: "meeting_start", session_id: sessionId, timestamp: new Date().toISOString(), pr_input: prInput, team: prTeamName });
+      await emitBus("user_command", { command: "team-review", pr_input: prInput, team: prTeamName });
 
       activeTeamName = prTeamName;
       activeTeamPreview = team;
@@ -2185,6 +2201,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         "You are now running a PR Review for the Sentry Java SDK.",
         `Session ID: ${sessionId}`,
         `PR: ${prInput}`,
+        `Team: ${prTeamName}`,
         `Report path: ${reportPath}`,
         ...(memoCopyPath ? [`Additional report copy path: ${memoCopyPath}`] : []),
         `Findings directory: ${findingsDir}`,
