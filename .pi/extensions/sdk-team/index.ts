@@ -15,6 +15,7 @@ type LeaderConfig = { id: string; name: string; model: string; thinking?: Thinki
 type ScoutConfig = { id: string; name: string; model: string; thinking?: ThinkingLevel; color: string; recon?: boolean; "fact-check"?: boolean; instructions?: string; "instructions-file"?: string };
 type TeamFile = { leader?: LeaderConfig; members: TeamMemberConfig[]; scouts?: ScoutConfig[] };
 type ResolvedTeam = { leader: LeaderConfig; members: TeamMemberConfig[]; allMembers: TeamMemberConfig[]; childrenOf: Map<string, string[]>; scouts: ScoutConfig[] };
+type WidgetView = "condensed" | "top" | "full";
 type Config = {
   version: number;
   paths: { root: string; briefs_dir: string; memos_dir: string; concerns_dir: string; expertise_dir: string; deliberations_dir: string; teams_dir: string };
@@ -80,6 +81,7 @@ type DeliberationState = {
   ended: boolean;
   wrapRequired: boolean;
   activeRoundId?: string;
+  activeRoundNumber?: number;
   cancelRequested: boolean;
   wrapNowRequested: boolean;
   activeProcs: Set<ChildProcess>;
@@ -620,6 +622,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
   let pendingMaxTimeMinutes: number | undefined;
   let pendingMaxBudgetUsd: number | undefined;
   let pendingMeetingDoneLabel: string | undefined;
+  let widgetView: WidgetView = "top";
 
   const loadEffectiveConfig = async (): Promise<Config> => {
     const cfg = await loadConfig();
@@ -761,53 +764,126 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
     if (!state) return ctx.ui.setWidget("sdk-team", undefined);
 
     ctx.ui.setWidget("sdk-team", (_tui: any, theme: any) => {
-      const { truncateToWidth } = require("@mariozechner/pi-tui");
+      const { truncateToWidth, visibleWidth } = require("@mariozechner/pi-tui");
       const elapsed = (Date.now() - state!.startMs) / 60000;
       const limits = state!.config.limits;
+      const maxParallel = state!.config.control?.max_parallel ?? 4;
 
       const statusColor = (s: string) =>
-        s === "idle" ? "dim" : s === "done" ? "success" : s === "failed" ? "error" : s === "timeout" ? "warning" : s === "cancelled" ? "error" : s === "thinking" ? "accent" : "muted";
+        s === "idle" ? "dim" : s === "done" ? "success" : s === "failed" ? "error" : s === "timeout" ? "warning" : s === "cancelled" ? "error" : s === "thinking" ? "accent" : s === "partial" ? "warning" : "muted";
+      const statusLabel = (s: string) =>
+        s === "idle" ? "⏸" : s === "done" ? "✅" : s === "failed" ? "❌" : s === "timeout" ? "⏱" : s === "cancelled" ? "🛑" : s === "partial" ? "⚠️" : "🧠";
+      const colorStatus = (s: string) => theme.fg(statusColor(s), statusLabel(s));
+      const nextView = (v: WidgetView): WidgetView => v === "condensed" ? "top" : v === "top" ? "full" : "condensed";
+      const topLevel = [...state!.team.members, ...state!.team.scouts.map((s) => ({ ...s, subteam: undefined }))];
+      const topLevelIds = new Set(topLevel.map((m) => m.id));
+
+      const childIds = (id: string): string[] => state!.team.childrenOf.get(id) || [];
+      const descendantIds = (id: string): string[] => {
+        const ids: string[] = [];
+        for (const child of childIds(id)) {
+          ids.push(child, ...descendantIds(child));
+        }
+        return ids;
+      };
+      const countStatuses = (ids: string[]) => {
+        const counts: Record<string, number> = { thinking: 0, done: 0, idle: 0, failed: 0, timeout: 0, cancelled: 0, partial: 0 };
+        for (const id of ids) counts[state!.runtime[id]?.status || "idle"] = (counts[state!.runtime[id]?.status || "idle"] || 0) + 1;
+        return counts;
+      };
+      const countLine = (counts: Record<string, number>) => [
+        counts.thinking ? `${theme.fg("accent", "🧠")} ${counts.thinking} active` : "",
+        counts.done ? `${theme.fg("success", "✅")} ${counts.done} done` : "",
+        counts.partial ? `${theme.fg("warning", "⚠️")} ${counts.partial} partial` : "",
+        counts.failed ? `${theme.fg("error", "❌")} ${counts.failed} failed` : "",
+        counts.timeout ? `${theme.fg("warning", "⏱")} ${counts.timeout} timeout` : "",
+        counts.cancelled ? `${theme.fg("error", "🛑")} ${counts.cancelled} cancelled` : "",
+        counts.idle ? `${theme.fg("dim", "⏸")} ${counts.idle} idle` : "",
+      ].filter(Boolean).join(" · ") || theme.fg("dim", "none");
+      const runtimeCost = (id: string) => `$${(state!.runtime[id]?.cost || 0).toFixed(2)}`;
+      const activeNames = (ids: string[]) => ids.filter((id) => state!.runtime[id]?.status === "thinking").map((id) => state!.agents.get(id)?.name || id);
+      const subteamSummary = (id: string): string => {
+        const descendants = descendantIds(id);
+        if (!descendants.length) return runtimeCost(id);
+        const counts = countStatuses(descendants);
+        const doneLike = counts.done + counts.partial;
+        const active = activeNames(descendants);
+        return [
+          `${doneLike}/${descendants.length} done`,
+          active.length ? `active: ${active.join(", ")}` : "",
+          runtimeCost(id),
+        ].filter(Boolean).join(" · ");
+      };
+      const rowFor = (id: string, prefix: string, nameOverride?: string) => {
+        const agent = state!.agents.get(id);
+        const rt = state!.runtime[id];
+        const name = nameOverride || agent?.name || id;
+        return `${theme.fg("dim", prefix)} ${colorStatus(rt?.status || "idle")} ${theme.fg(statusColor(rt?.status || "idle"), name)}   ${theme.fg("dim", subteamSummary(id))}`;
+      };
+      const renderTree = (ids: string[], prefix = ""): string[] => {
+        const rows: string[] = [];
+        ids.forEach((id, index) => {
+          const last = index === ids.length - 1;
+          rows.push(rowFor(id, `${prefix}${last ? "└─" : "├─"}`));
+          const children = childIds(id);
+          if (children.length) rows.push(...renderTree(children, `${prefix}${last ? "   " : "│  "}`));
+        });
+        return rows;
+      };
 
       const wrapFlag = state!.wrapRequired ? theme.fg("warning", " ⚡WRAP") : "";
       const cancelFlag = state!.cancelRequested ? theme.fg("error", " 🛑CANCEL") : "";
+      const round = state!.activeRoundNumber ? `r${state!.activeRoundNumber}` : "idle";
+      const activeCount = [...state!.team.allMembers.map((m) => m.id), ...state!.scoutIds].filter((id) => state!.runtime[id]?.status === "thinking").length;
+      const header = [
+        theme.fg("accent", `━━ SDK Team: ${activeTeamName || "unknown"} ━━`),
+        wrapFlag,
+        cancelFlag,
+        theme.fg("muted", ` · ${round}`),
+        theme.fg("muted", ` · $${state!.totalCost.toFixed(2)}/$${limits.max_budget_usd.toFixed(2)}`),
+        theme.fg("muted", ` · ${elapsed.toFixed(1)}/${limits.max_time_minutes}m`),
+        theme.fg("muted", ` · ${activeCount}/${maxParallel} active`),
+        theme.fg("dim", ` · ctrl+shift+t: ${nextView(widgetView)}`),
+      ].join("");
 
-      const header = theme.fg("accent", "━━ SDK Team ━━") + wrapFlag + cancelFlag;
-      const timeLine = theme.fg("muted", "⏱ ") + renderBar(elapsed, limits.max_time_minutes, limits.min_time_minutes, 16) + ` ${elapsed.toFixed(1)}/${limits.max_time_minutes}m`;
-      const budgetLine = theme.fg("muted", "💰") + renderBar(state!.totalCost, limits.max_budget_usd, limits.min_budget_usd, 16) + ` $${state!.totalCost.toFixed(2)}/$${limits.max_budget_usd.toFixed(2)}`;
+      const waiting = topLevel.filter((m) => state!.runtime[m.id]?.status === "thinking").map((m) => m.name);
+      const waitingLine = waiting.length ? `Waiting: ${waiting.join(", ")}` : "Waiting: none";
+      const lines: string[] = [header, theme.fg(waiting.length ? "muted" : "dim", waitingLine)];
 
-      // Build compact agent cells
-      const members = allParticipantConfigs(state!.team);
-      const cells: string[] = [];
-      for (const m of members) {
-        const a = state!.agents.get(m.id);
-        const rt = state!.runtime[m.id];
-        const tag = rt.status === "idle" ? "IDLE" : rt.status === "done" ? "DONE" : rt.status === "failed" ? "FAIL" : rt.status === "timeout" ? "TIME" : rt.status === "cancelled" ? "STOP" : rt.status === "partial" ? "PART" : "WORK";
-        const name = (a?.name ?? m.id).slice(0, 12).padEnd(12);
-        const costStr = `$${rt.cost.toFixed(2)}`;
-        const outStr = `↑${rt.outgoing}`;
-        const modelForStats = rt.modelUsed || a?.model;
-        const maxCtx = formatThousands(resolveModelContextLimitTokens(modelForStats));
-        const ctxUsed = rt.contextUsed == null ? "?" : formatThousands(rt.contextUsed);
-        const ctxStr = `tok:${ctxUsed}/${maxCtx}`.padEnd(14);
-        const coloredTag = theme.fg(statusColor(rt.status), `[${tag}]`);
-        const coloredName = theme.fg(statusColor(rt.status), name);
-        cells.push(`${coloredTag} ${coloredName} ${theme.fg("muted", costStr)} ${theme.fg("dim", outStr)} ${theme.fg("dim", ctxStr)}`);
+      if (widgetView === "condensed") {
+        const topCounts = countStatuses(topLevel.map((m) => m.id));
+        const specialistIds = state!.team.allMembers.map((m) => m.id).filter((id) => !topLevelIds.has(id));
+        lines.push(`Top-level: ${countLine(topCounts)}`);
+        if (specialistIds.length) lines.push(`Subteams: ${countLine(countStatuses(specialistIds))}`);
+      } else if (widgetView === "top") {
+        const rows = topLevel.map((m, index) => rowFor(m.id, index === topLevel.length - 1 ? "└─" : "├─"));
+        const specialistIds = state!.team.allMembers.map((m) => m.id).filter((id) => !topLevelIds.has(id));
+        lines.push(...rows);
+        if (specialistIds.length) lines.push(theme.fg("dim", `specialists hidden: ${countLine(countStatuses(specialistIds))}`));
+      } else {
+        lines.push(...renderTree(topLevel.map((m) => m.id)));
       }
 
-      // Lay out in 2 columns
-      const colCount = 2;
-      const rows: string[] = [];
-      for (let i = 0; i < cells.length; i += colCount) {
-        const row = cells.slice(i, i + colCount).join("  │  ");
-        rows.push(row);
-      }
-
-      const lines = [header, `${timeLine}  ${budgetLine}`, ...rows];
+      const toColumns = (rows: string[], width: number): string[] => {
+        if (widgetView !== "top" || width < 120 || rows.length < 6) return rows;
+        const splitAt = Math.ceil(rows.length / 2);
+        const left = rows.slice(0, splitAt);
+        const right = rows.slice(splitAt);
+        const colWidth = Math.floor((width - 3) / 2);
+        const out: string[] = [];
+        for (let i = 0; i < left.length; i++) {
+          const l = truncateToWidth(left[i] || "", colWidth, "");
+          const pad = " ".repeat(Math.max(1, colWidth - visibleWidth(l)));
+          out.push(`${l}${pad}${theme.fg("dim", " │ ")}${right[i] || ""}`);
+        }
+        return out;
+      };
 
       return {
         render: (width: number) => {
           if (width < 4) return [];
-          return lines.map((l: string) => truncateToWidth(l, width));
+          const [h, w, ...rest] = lines;
+          return [h, w, ...toColumns(rest, width)].map((l: string) => truncateToWidth(l, width));
         },
         invalidate: () => {},
       };
@@ -966,10 +1042,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
 
   const tmuxLog = async (agentId: string, line: string) => {
     if (!state || !state.tmuxEnabled) return;
-    // Write to per-agent log file; tail -f in pane picks it up
     await appendAgentLog(agentId, line);
-    // Ensure pane exists (lazy creation on first log)
-    if (!state.tmuxWindows[agentId]) await tmuxEnsurePane(agentId);
   };
 
   const gracefulCancel = async (ctx: any, reason: string) => {
@@ -1296,6 +1369,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
     usedModel?: string;
     usedThinking?: ThinkingLevel;
     result: { status: SubagentCallResult["status"]; text: string; cost: number; contextTokens: number; model?: string; warnings: string[] };
+    children?: NodeResult[];
   };
 
   // Runs a single agent's own subprocess call (leaf work, or a subteam-parent's synthesis call).
@@ -1448,6 +1522,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
     }
 
     const callResult = await callAgent(agent, roundId, messageId, message, toolCallId, subteamBlock, semaphore, ctx);
+    if (childOutcomes.length) callResult.children = childOutcomes;
 
     const ownFailed = callResult.result.status === "failed" || callResult.result.status === "timeout" || callResult.result.status === "cancelled";
     if (children.length && ownFailed) {
@@ -1596,6 +1671,15 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       return { render: (width: number) => { if (width < 4) return []; return lines.map((l: string) => truncateToWidth(l, width)); }, invalidate: () => {} };
     });
   };
+
+  pi.registerShortcut("ctrl+shift+t", {
+    description: "Cycle sdk-team widget detail level",
+    handler: (ctx) => {
+      widgetView = widgetView === "condensed" ? "top" : widgetView === "top" ? "full" : "condensed";
+      if (state) updateWidget(ctx);
+      ctx.ui.notify(`sdk-team widget: ${widgetView}`, "info");
+    },
+  });
 
   pi.on("session_start", async (_event, ctx) => {
     try {
@@ -1967,6 +2051,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         totalCost: 0,
         ended: false,
         wrapRequired: false,
+        activeRoundNumber: 0,
         cancelRequested: false,
         wrapNowRequested: false,
         activeProcs: new Set(),
@@ -1982,7 +2067,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         scoutIds: team.scouts.map((s) => s.id),
       };
 
-      // Create per-agent log files for tmux tail
+      // Create per-agent log files
       const agentLogsDir = path.join(runDir, "agents");
       await ensureDir(agentLogsDir);
       const tmuxLogFiles: Record<string, string> = {};
@@ -2121,6 +2206,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         totalCost: 0,
         ended: false,
         wrapRequired: false,
+        activeRoundNumber: 0,
         cancelRequested: false,
         wrapNowRequested: false,
         activeProcs: new Set(),
@@ -2141,7 +2227,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         reportPath,
       };
 
-      // Create per-agent log files for tmux tail
+      // Create per-agent log files
       const agentLogsDir = path.join(runDir, "agents");
       await ensureDir(agentLogsDir);
       const tmuxLogFiles: Record<string, string> = {};
@@ -2257,6 +2343,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
 
       const roundId = `round-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
       state.activeRoundId = roundId;
+      state.activeRoundNumber = (state.activeRoundNumber || 0) + 1;
       await emitBus("queued", { from: sender, to: toRaw, payload: message }, roundId);
       await appendJsonl(state.conversationLog, { type: "message", from: sender, to: typeof toRaw === "string" ? toRaw : toRaw.join(","), message, timestamp: new Date().toISOString() });
 
@@ -2265,6 +2352,15 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       if (state.runtime[leaderId]) state.runtime[leaderId].outgoing += 1;
 
       const responses: Array<{ from: string; status: string; message: string; cost: number }> = [];
+      const responseTrees: Array<{ id: string; name: string; status: string; message: string; cost: number; children: any[] }> = [];
+      const serializeNodeResult = (node: NodeResult): { id: string; name: string; status: string; message: string; cost: number; children: any[] } => ({
+        id: node.id,
+        name: node.agent.name,
+        status: node.result.status,
+        message: node.result.text,
+        cost: node.result.cost,
+        children: (node.children || []).map(serializeNodeResult),
+      });
 
       // Build a name→id lookup so agents can be addressed by name or id
       const nameToId = new Map<string, string>();
@@ -2316,6 +2412,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
           markModelHealth(job.agent.model, false);
           await updatePaneTitle(job.id);
           responses.push({ from: job.agent.name, status: "failed", message: `(error: ${errMsg})`, cost: 0 });
+          responseTrees.push({ id: job.id, name: job.agent.name, status: "failed", message: `(error: ${errMsg})`, cost: 0, children: [] });
           continue;
         }
         const { id, agent, result, usedModel, usedThinking } = outcome.value;
@@ -2330,6 +2427,7 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         await updatePaneTitle(id);
 
         responses.push({ from: agent.name, status: result.status, message: result.text, cost: result.cost });
+        responseTrees.push(serializeNodeResult(outcome.value));
 
         if (result.status === "completed" || result.status === "partial") {
           await emitBus("agent_response", { agent_id: id, payload: result.text, cost_delta: result.cost, context_tokens: result.contextTokens, model: usedModel }, roundId, messageId);
@@ -2365,16 +2463,17 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         message,
       ].join("\n");
 
-      const responseBlocks = responses.length
-        ? responses
-            .map(
-              (r) =>
-                [
-                  `### ${r.from} -> all (${r.status})`,
-                  r.message || "(no content)",
-                  `*Cost:* $${r.cost.toFixed(4)}`,
-                ].join("\n"),
-            )
+      const responseBlocks = responseTrees.length
+        ? responseTrees
+            .map((r) => {
+              const childNote = r.children.length ? `\n\n_Considered ${r.children.length} specialist${r.children.length === 1 ? "" : "s"}._` : "";
+              return [
+                `### ${r.name} -> all (${r.status})`,
+                r.message || "(no content)",
+                childNote,
+                `*Cost:* $${r.cost.toFixed(4)}`,
+              ].filter(Boolean).join("\n");
+            })
             .join("\n\n")
         : "### No responses\n(no agent returned a response)";
 
@@ -2390,10 +2489,12 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
         content: [{ type: "text", text: `${header}\n\n${responseBlocks}${footer}` }],
         details: {
           round_id: roundId,
+          round_number: state.activeRoundNumber,
           from: sender,
           to: toRaw,
           message,
           responses,
+          response_trees: responseTrees,
           constraints: {
             elapsed_minutes: Number(elapsed.toFixed(2)),
             total_cost: Number(state.totalCost.toFixed(4)),
@@ -2404,6 +2505,50 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
             wrap_required: state.wrapRequired,
           },
         },
+      };
+    },
+    renderResult(result, { expanded, isPartial }, theme, context) {
+      const { truncateToWidth } = require("@mariozechner/pi-tui");
+      const width = context?.width ?? 100;
+      if (isPartial) {
+        return { render: (w: number) => [truncateToWidth(theme.fg("warning", "sdk-team round in progress…"), w || width)], invalidate: () => {} };
+      }
+
+      const details = result.details as any;
+      const trees = details?.response_trees || [];
+      const statusIcon = (s: string) => s === "completed" ? "✅" : s === "partial" ? "⚠️" : s === "timeout" ? "⏱" : s === "failed" ? "❌" : s === "cancelled" ? "🛑" : "•";
+      const statusColor = (s: string) => s === "completed" ? "success" : s === "partial" || s === "timeout" ? "warning" : s === "failed" || s === "cancelled" ? "error" : "muted";
+      const oneLine = (text: string, max = 220) => (text || "(no content)").replace(/\s+/g, " ").trim().slice(0, max) + ((text || "").replace(/\s+/g, " ").trim().length > max ? "…" : "");
+      const blockText = (text: string, max = 1400) => {
+        const trimmed = (text || "(no content)").trim();
+        return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
+      };
+      const renderNode = (node: any, prefix = ""): string[] => {
+        const childNote = node.children?.length ? theme.fg("dim", ` · ${node.children.length} specialist${node.children.length === 1 ? "" : "s"}`) : "";
+        const line = `${theme.fg("dim", prefix)}${theme.fg(statusColor(node.status), statusIcon(node.status))} ${theme.fg(statusColor(node.status), node.name)}${childNote} ${theme.fg("dim", `$${Number(node.cost || 0).toFixed(4)}`)}`;
+        const rows = [line];
+        if (expanded) {
+          rows.push(...blockText(node.message).split("\n").map((l: string) => `${theme.fg("dim", `${prefix}  │ `)}${l}`));
+          for (const child of node.children || []) rows.push(...renderNode(child, `${prefix}  `));
+        } else {
+          rows.push(`${theme.fg("dim", `${prefix}  └ `)}${oneLine(node.message)}`);
+        }
+        return rows;
+      };
+
+      const toLabel = Array.isArray(details?.to) ? details.to.join(", ") : details?.to;
+      const header = theme.fg("accent", `Converse Round ${details?.round_number ? `r${details.round_number}` : details?.round_id || ""}`) + theme.fg("dim", ` · ${details?.from || "SDK Engineer"} → ${toLabel || "team"}`);
+      const hint = expanded ? theme.fg("dim", "ctrl+o: collapse specialist details") : theme.fg("dim", "ctrl+o: expand specialist details");
+      const promptLine = `${theme.fg("dim", "→ ")}${oneLine(details?.message || "", 260)}`;
+      const lines = [header + " " + hint, promptLine, ...trees.flatMap((t: any) => renderNode(t))];
+
+      return {
+        render: (w: number) => {
+          const maxWidth = w || width;
+          if (maxWidth < 4) return [];
+          return lines.map((l: string) => truncateToWidth(l, maxWidth));
+        },
+        invalidate: () => {},
       };
     },
   });
