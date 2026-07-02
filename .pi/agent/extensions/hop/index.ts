@@ -542,8 +542,10 @@ export default function hop(pi: ExtensionAPI) {
 			"Use hop_topic when the user asks about the current hop topic, available topics, or how to launch hop steps.",
 			"Use hop_topic action=command to dry-run hop steps before asking the user to launch them.",
 			"After the user confirms launch, run the returned command in a new tmux window; do not self-invoke /topic review with execute_command.",
-			"Use noTopic=true with reviewTarget for ad-hoc PR reviews without topic files.",
-			"Use team=pr-review-extensive for critical PR reviews that should run the extensive sdk-team review board.",
+			"If the command contains newlines or shell-sensitive text, launch it via a temporary script instead of inlining it in tmux new-window.",
+			"Use noTopic=true with reviewTarget for ad-hoc PR reviews without topic files; append extra review instructions to reviewTarget, not reviewFile.",
+			"reviewFile is the output report path, not an input context file.",
+			"Use team=pr-review-extensive for extensive, critical, or exhaustive PR reviews.",
 		],
 		parameters: Type.Object({
 			action: Type.String({ description: "status, list, set, current, select, or command" }),
@@ -551,10 +553,10 @@ export default function hop(pi: ExtensionAPI) {
 			step: Type.Optional(Type.String({ description: "Hop step for action=command" })),
 			allowMissingContext: Type.Optional(Type.Boolean({ description: "Pass --allow-missing-context to hop dry-run" })),
 			noTopic: Type.Optional(Type.Boolean({ description: "Pass --no-topic to hop dry-run; only for team-review" })),
-			reviewTarget: Type.Optional(Type.String({ description: "Pass --review-target to hop dry-run" })),
-			reviewFile: Type.Optional(Type.String({ description: "Pass --review-file to hop dry-run" })),
+			reviewTarget: Type.Optional(Type.String({ description: "Pass --review-target to hop dry-run; include extra review instructions here after the PR/URL" })),
+			reviewFile: Type.Optional(Type.String({ description: "Pass --review-file to hop dry-run; output report path only, not input context" })),
 			reviewIdPrefix: Type.Optional(Type.String({ description: "Pass --review-id-prefix to hop dry-run" })),
-			team: Type.Optional(Type.String({ description: "Pass --team to hop dry-run; use pr-review-extensive for critical team-review runs" })),
+			team: Type.Optional(Type.String({ description: "Pass --team to hop dry-run; use pr-review-extensive for extensive, critical, or exhaustive team-review runs" })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const action = String(params.action || "status");
