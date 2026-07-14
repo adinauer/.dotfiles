@@ -197,7 +197,7 @@ EOF
         printf "h:%s\t%s\n", key, color("1;34", "━━ " title " ━━")
       }
       function print_window(wid, usage, skip_favorites, marker, favorite_marker, usage_label, label, path) {
-        if (!(wid in live) || (skip_favorites && (wid in favorite))) {
+        if (!(wid in live)) {
           return
         }
         marker = (wid == current_window) ? "▸ " : "  "
