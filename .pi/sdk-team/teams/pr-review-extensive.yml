@@ -13,7 +13,7 @@ leader:
 scouts:
   - id: review-scout
     name: "Review Scout"
-    model: anthropic/claude-haiku-4-5
+    model: openai-codex/gpt-5.6-luna
     thinking: low
     color: "#94A3B8"
     recon: true
@@ -21,7 +21,7 @@ scouts:
 
   - id: test-scout
     name: "Test Scout"
-    model: anthropic/claude-haiku-4-5
+    model: openai-codex/gpt-5.6-luna
     thinking: low
     color: "#64748B"
     recon: true
@@ -34,7 +34,7 @@ scouts:
 
   - id: dependency-scout
     name: "Dependency Scout"
-    model: anthropic/claude-haiku-4-5
+    model: openai-codex/gpt-5.6-luna
     thinking: low
     color: "#475569"
     recon: true
@@ -46,7 +46,7 @@ scouts:
 
   - id: prior-art-scout
     name: "Prior Art Scout"
-    model: anthropic/claude-haiku-4-5
+    model: openai-codex/gpt-5.6-luna
     thinking: low
     color: "#334155"
     recon: true
