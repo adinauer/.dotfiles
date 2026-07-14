@@ -11,7 +11,7 @@ PID_FILE="$STATE_DIR/daemon.pid"
 LAST_TICK_FILE="$STATE_DIR/last_tick"
 HEARTBEAT_INTERVAL="${TMUX_WINDOW_USAGE_INTERVAL:-30}"
 SLEEP_GAP_CUTOFF="${TMUX_WINDOW_USAGE_SLEEP_CUTOFF:-90}"
-BUCKET_SECONDS="${TMUX_WINDOW_USAGE_BUCKET_SECONDS:-300}"
+BUCKET_SECONDS="${TMUX_WINDOW_USAGE_BUCKET_SECONDS:-900}"
 DEFAULT_TODAY_SECONDS=$((12 * 60 * 60))
 DEFAULT_OLDER_SECONDS=$((7 * 24 * 60 * 60))
 
@@ -47,43 +47,42 @@ CREATE TABLE IF NOT EXISTS usage_buckets (
   pane_current_path TEXT NOT NULL,
   seconds INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
+  alive INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (server_key, window_id, bucket_start)
-);
-
-CREATE TABLE IF NOT EXISTS live_windows (
-  server_key TEXT NOT NULL,
-  window_id TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  session_name TEXT NOT NULL,
-  window_index TEXT NOT NULL,
-  window_name TEXT NOT NULL,
-  pane_current_path TEXT NOT NULL,
-  last_seen_at INTEGER NOT NULL,
-  PRIMARY KEY (server_key, window_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_buckets_lookup
   ON usage_buckets (server_key, bucket_start, window_id);
 SQL
+
+  if ! sqlite "SELECT 1 FROM pragma_table_info('usage_buckets') WHERE name = 'alive';" | grep -q 1; then
+    sqlite "ALTER TABLE usage_buckets ADD COLUMN alive INTEGER NOT NULL DEFAULT 1;"
+  fi
+  sqlite "DROP TABLE IF EXISTS live_windows;"
 }
 
 server_key() {
   tmux display-message -p '#{pid}' 2>/dev/null || printf 'unknown'
 }
 
-refresh_live_windows() {
-  local server now sep sql sid sname idx wid wname path
+refresh_window_liveness() {
+  local server live_ids in_list sql wid
   server=$(server_key)
-  now=$(date +%s)
-  sep=$'\t'
-  sql="BEGIN; DELETE FROM live_windows WHERE server_key = $(q "$server");"
+  live_ids=$(tmux list-windows -a -F '#{window_id}' 2>/dev/null || true)
+  [ -n "$live_ids" ] || return 0
 
-  while IFS="$sep" read -r sid sname idx wid wname path; do
-    [ -n "${wid:-}" ] || continue
-    sql+="INSERT OR REPLACE INTO live_windows (server_key, window_id, session_id, session_name, window_index, window_name, pane_current_path, last_seen_at) VALUES ($(q "$server"), $(q "$wid"), $(q "$sid"), $(q "$sname"), $(q "$idx"), $(q "$wname"), $(q "$path"), $now);"
-  done < <(tmux list-windows -a -F "#{session_id}${sep}#{session_name}${sep}#{window_index}${sep}#{window_id}${sep}#{window_name}${sep}#{pane_current_path}" 2>/dev/null || true)
+  in_list=""
+  while IFS= read -r wid; do
+    [ -n "$wid" ] || continue
+    if [ -n "$in_list" ]; then
+      in_list+=", "
+    fi
+    in_list+=$(q "$wid")
+  done <<< "$live_ids"
 
-  sql+="COMMIT;"
+  [ -n "$in_list" ] || return 0
+
+  sql="UPDATE usage_buckets SET alive = 0 WHERE server_key = $(q "$server") AND alive = 1 AND window_id NOT IN ($in_list);"
   printf '%s' "$sql" | sqlite3 "$DB"
 }
 
@@ -102,7 +101,7 @@ attached_active_windows() {
 
 tick() {
   init_db
-  refresh_live_windows
+  refresh_window_liveness
 
   local now last delta bucket server sep sql sid sname idx wid wname path active_windows
   now=$(date +%s)
@@ -137,7 +136,7 @@ tick() {
 
   while IFS="$sep" read -r sid sname idx wid wname path; do
     [ -n "${wid:-}" ] || continue
-    sql+="INSERT INTO usage_buckets (server_key, window_id, bucket_start, session_id, session_name, window_index, window_name, pane_current_path, seconds, updated_at) VALUES ($(q "$server"), $(q "$wid"), $bucket, $(q "$sid"), $(q "$sname"), $(q "$idx"), $(q "$wname"), $(q "$path"), $delta, $now) ON CONFLICT(server_key, window_id, bucket_start) DO UPDATE SET session_id = excluded.session_id, session_name = excluded.session_name, window_index = excluded.window_index, window_name = excluded.window_name, pane_current_path = excluded.pane_current_path, seconds = usage_buckets.seconds + excluded.seconds, updated_at = excluded.updated_at;"
+    sql+="INSERT INTO usage_buckets (server_key, window_id, bucket_start, session_id, session_name, window_index, window_name, pane_current_path, seconds, updated_at, alive) VALUES ($(q "$server"), $(q "$wid"), $bucket, $(q "$sid"), $(q "$sname"), $(q "$idx"), $(q "$wname"), $(q "$path"), $delta, $now, 1) ON CONFLICT(server_key, window_id, bucket_start) DO UPDATE SET session_id = excluded.session_id, session_name = excluded.session_name, window_index = excluded.window_index, window_name = excluded.window_name, pane_current_path = excluded.pane_current_path, seconds = usage_buckets.seconds + excluded.seconds, updated_at = excluded.updated_at, alive = 1;"
   done <<< "$active_windows"
 
   sql+="COMMIT;"
@@ -146,6 +145,9 @@ tick() {
 
 report() {
   init_db
+  if [ "${TMUX_WINDOW_USAGE_SKIP_REFRESH:-}" != 1 ]; then
+    refresh_window_liveness
+  fi
 
   local since before now lower upper server
   since="${1:-$DEFAULT_TODAY_SECONDS}"
@@ -156,15 +158,13 @@ report() {
   server=$(server_key)
 
   sqlite -separator $'\t' \
-    "SELECT u.window_id, SUM(u.seconds) AS total_seconds
-       FROM usage_buckets u
-       JOIN live_windows l
-         ON l.server_key = u.server_key
-        AND l.window_id = u.window_id
-      WHERE u.server_key = $(q "$server")
-        AND u.bucket_start >= $lower
-        AND u.bucket_start < $upper
-      GROUP BY u.window_id
+    "SELECT window_id, SUM(seconds) AS total_seconds
+       FROM usage_buckets
+      WHERE server_key = $(q "$server")
+        AND alive = 1
+        AND bucket_start >= $lower
+        AND bucket_start < $upper
+      GROUP BY window_id
       HAVING total_seconds > 0
       ORDER BY total_seconds DESC
       LIMIT 50;"
@@ -189,7 +189,8 @@ daemon() {
   fi
 
   printf '%s\n' "$$" > "$PID_FILE"
-  trap 'rm -f "$PID_FILE"' EXIT INT TERM
+  trap 'rm -f "$PID_FILE"' EXIT
+  trap 'rm -f "$PID_FILE"; exit 0' INT TERM
 
   while :; do
     tick || true
@@ -208,6 +209,10 @@ case "${1:-}" in
     shift
     report "$@"
     ;;
+  refresh-liveness)
+    init_db
+    refresh_window_liveness
+    ;;
   prune)
     shift
     prune "$@"
@@ -220,7 +225,8 @@ Commands:
   daemon              Start the 30s sleep-aware heartbeat daemon
   tick                Record one heartbeat
   report [since] [before]
-                      Print window_id and seconds for live windows
+                      Print window_id and seconds for alive windows
+  refresh-liveness    Mark usage for closed windows as not alive
                       Defaults: since=12h, before=0
   prune [seconds]     Delete usage older than the cutoff, default 30d
 EOF

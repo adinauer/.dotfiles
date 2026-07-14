@@ -95,12 +95,13 @@ if [ "${1:-}" = "--list" ]; then
   print_window_by_id() {
     wid="$1"
     usage="${2:-}"
-    metadata=$(tmux display-message -t "$wid" -p "#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}" 2>/dev/null || true)
-    [ -n "$metadata" ] || return 0
+    metadata=$(tmux display-message -t "$wid" -p "#{window_id}${SEP}#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}" 2>/dev/null || true)
+    [ -n "$metadata" ] || return 1
 
-    IFS="$SEP" read -r sid sname idx name path <<EOF
+    IFS="$SEP" read -r actual_wid sid sname idx name path <<EOF
 $metadata
 EOF
+    [ "$actual_wid" = "$wid" ] || return 1
 
     num="${sid#\$}"
     if [ "$sname" != "$num" ] && [ -n "$sname" ]; then
@@ -142,13 +143,14 @@ EOF
     printf "h:%s\t\x1b[1;34m━━ %s ━━\x1b[0m\n" "$title" "$title"
     [ -x "$_window_usage_bin" ] || return 0
 
-    "$_window_usage_bin" report "$since_seconds" "$before_seconds" | while IFS="$SEP" read -r wid seconds; do
+    TMUX_WINDOW_USAGE_SKIP_REFRESH=1 "$_window_usage_bin" report "$since_seconds" "$before_seconds" | while IFS="$SEP" read -r wid seconds; do
       [ -n "${wid:-}" ] || continue
       if grep -Fxq "$wid" "$listed_file" 2>/dev/null; then
         continue
       fi
-      print_window_by_id "$wid" "$(format_duration "$seconds")"
-      printf '%s\n' "$wid" >> "$listed_file"
+      if print_window_by_id "$wid" "$(format_duration "$seconds")"; then
+        printf '%s\n' "$wid" >> "$listed_file"
+      fi
     done
   }
 
@@ -156,12 +158,15 @@ EOF
     listed_file=$(mktemp)
     trap 'rm -f "$listed_file"' EXIT
 
+    [ -x "$_window_usage_bin" ] && "$_window_usage_bin" refresh-liveness >/dev/null 2>&1 || true
+
     printf "h:favorites\t\x1b[1;34m━━ favorites ━━\x1b[0m\n"
     tmux list-windows -a -F '#{window_id}' | while IFS= read -r wid; do
       [ -n "$wid" ] || continue
       if is_favorite "$wid"; then
-        print_window_by_id "$wid"
-        printf '%s\n' "$wid" >> "$listed_file"
+        if print_window_by_id "$wid"; then
+          printf '%s\n' "$wid" >> "$listed_file"
+        fi
       fi
     done
 
