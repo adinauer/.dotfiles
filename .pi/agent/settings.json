@@ -1,7 +1,7 @@
 {
   "lastChangelogVersion": "0.80.6",
-  "defaultProvider": "anthropic",
-  "defaultModel": "claude-fable-5",
+  "defaultProvider": "openrouter",
+  "defaultModel": "openai/gpt-5.6-sol",
   "defaultThinkingLevel": "high",
   "skills": [
     "~/.claude/skills"
