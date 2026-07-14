@@ -258,6 +258,40 @@ EOF
     exit 0
   fi
 
+  declare -A _window_usage_seconds=()
+  _window_usage_max=0
+  if [ -x "$_window_usage_bin" ]; then
+    while IFS="$SEP" read -r section wid seconds; do
+      [ "$section" = "today" ] || continue
+      [[ "$seconds" =~ ^[0-9]+$ ]] || continue
+      _window_usage_seconds["$wid"]="$seconds"
+      if [ "$seconds" -gt "$_window_usage_max" ]; then
+        _window_usage_max="$seconds"
+      fi
+    done < <(TMUX_WINDOW_USAGE_SKIP_REFRESH=1 "$_window_usage_bin" sections "$_favorites_today_seconds" "$_favorites_older_seconds" 2>/dev/null || true)
+  fi
+
+  usage_meter() {
+    local wid seconds filled i meter
+    wid="$1"
+    seconds="${_window_usage_seconds[$wid]:-0}"
+    filled=0
+    if [ "$_window_usage_max" -gt 0 ] && [ "$seconds" -gt 0 ]; then
+      filled=$(((seconds * 5 + _window_usage_max - 1) / _window_usage_max))
+      [ "$filled" -lt 1 ] && filled=1
+    fi
+
+    meter=""
+    for i in 1 2 3 4 5; do
+      if [ "$i" -le "$filled" ]; then
+        meter+=$'\x1b[35m●\x1b[0m'
+      else
+        meter+=$'\x1b[90m○\x1b[0m'
+      fi
+    done
+    printf '%s  ' "$meter"
+  }
+
   tmux list-sessions -F "#{session_id}${SEP}#{session_name}" | sort | while IFS="$SEP" read -r sid sname; do
     num="${sid#\$}"
     if [ "$sname" != "$num" ] && [ -n "$sname" ]; then
@@ -282,8 +316,9 @@ EOF
         if is_favorite "$wid"; then
           favorite_marker="★ "
         fi
-        printf "w:%s:%s\t%s%s\x1b[1;34m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
-          "$sname" "$idx" "$marker" "$favorite_marker" "$label" "$name" "$path"
+        meter=$(usage_meter "$wid")
+        printf "w:%s:%s\t%s%s%s\x1b[1;34m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
+          "$sname" "$idx" "$meter" "$marker" "$favorite_marker" "$label" "$name" "$path"
       done
     else
       printf "s:%s\t\x1b[1;34m━━ %s ━━\x1b[0m\n" "$sname" "$label"
@@ -304,8 +339,9 @@ EOF
           marker="▸ "
         fi
 
-        printf "w:%s:%s\t%s%s\x1b[33m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
-          "$sname" "$idx" "$marker" "$favorite_marker" "$idx" "$name" "$path"
+        meter=$(usage_meter "$wid")
+        printf "w:%s:%s\t%s%s%s\x1b[33m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
+          "$sname" "$idx" "$meter" "$marker" "$favorite_marker" "$idx" "$name" "$path"
       done
     fi
   done
