@@ -197,7 +197,7 @@ subagent({
 subagent({ name: "Iterate", interactive: true, fork: true, task: "Fix the bug where..." })
 
 // Override agent defaults when needed
-subagent({ name: "Worker", agent: "worker", model: "anthropic/claude-haiku-4-5", task: "Quick fix..." })
+subagent({ name: "Worker", agent: "worker", model: "openrouter/anthropic/claude-haiku-4.5", task: "Quick fix..." })
 
 // Parallel subagents — run multiple agents concurrently with tiled layout
 parallel_subagents({

@@ -78,7 +78,7 @@ Example output:
   ]
 }`;
 
-const HAIKU_MODEL_ID = "claude-haiku-4-5";
+const HAIKU_MODEL_ID = "anthropic/claude-haiku-4.5";
 
 /**
  * Prefer Haiku for extraction (fast, cheap), otherwise fallback to the current model.
@@ -90,7 +90,7 @@ async function selectExtractionModel(
 		getApiKeyAndHeaders: (model: Model<Api>) => Promise<{ ok: true; apiKey?: string; headers?: Record<string, string> } | { ok: false; error: string }>;
 	},
 ): Promise<Model<Api>> {
-	const haikuModel = modelRegistry.find("anthropic", HAIKU_MODEL_ID);
+	const haikuModel = modelRegistry.find("openrouter", HAIKU_MODEL_ID);
 	if (haikuModel) {
 		const auth = await modelRegistry.getApiKeyAndHeaders(haikuModel);
 		if (auth.ok && auth.apiKey) {

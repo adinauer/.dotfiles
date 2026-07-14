@@ -122,7 +122,7 @@ Respond ONLY with valid JSON, no other text, no markdown fences:
         "--no-session",
         "--no-tools",
         "--model",
-        "anthropic/claude-haiku-3-5",
+        "openrouter/anthropic/claude-haiku-4.5",
         judgePrompt,
       ],
       { timeout: 30000 }

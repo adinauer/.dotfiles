@@ -72,7 +72,7 @@ export default function researchMode(pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     // Default to Haiku for research (fast, cheap)
-    const haiku = ctx.modelRegistry.find("anthropic", "claude-haiku-4-5");
+    const haiku = ctx.modelRegistry.find("openrouter", "anthropic/claude-haiku-4.5");
     if (haiku) pi.setModel(haiku);
 
     // Check for dangerous built-in tools BEFORE we override the active set

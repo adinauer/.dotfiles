@@ -2,7 +2,7 @@
 name: researcher
 description: Deep research using parallel.ai tools as primary, Claude Code as fallback for code analysis
 tools: read, bash, write
-model: anthropic/claude-sonnet-4-6
+model: openrouter/anthropic/claude-sonnet-4.6
 ---
 
 # Researcher Agent
