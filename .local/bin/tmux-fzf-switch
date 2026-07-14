@@ -6,6 +6,9 @@ set -euo pipefail
 
 SELF="$(realpath "$0")"
 _favorites_file="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-fzf-switch/favorites"
+_window_usage_bin="${TMUX_WINDOW_USAGE_BIN:-$HOME/.local/bin/tmux-window-usage}"
+_favorites_today_seconds="${TMUX_FZF_TODAY_SECONDS:-43200}"
+_favorites_older_seconds="${TMUX_FZF_OLDER_SECONDS:-604800}"
 
 ensure_favorites_file() {
   mkdir -p "$(dirname "$_favorites_file")"
@@ -79,6 +82,94 @@ if [ "${1:-}" = "--list" ]; then
   current_window=$(tmux display-message -p '#{window_id}')
   # Use TAB as field separator — window/session names can legitimately contain '|'
   SEP=$'\t'
+
+  format_duration() {
+    seconds="${1:-0}"
+    if [ "$seconds" -ge 3600 ]; then
+      printf '%dh%02dm' "$((seconds / 3600))" "$(((seconds % 3600) / 60))"
+    else
+      printf '%dm' "$(((seconds + 59) / 60))"
+    fi
+  }
+
+  print_window_by_id() {
+    wid="$1"
+    usage="${2:-}"
+    metadata=$(tmux display-message -t "$wid" -p "#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}" 2>/dev/null || true)
+    [ -n "$metadata" ] || return 0
+
+    IFS="$SEP" read -r sid sname idx name path <<EOF
+$metadata
+EOF
+
+    num="${sid#\$}"
+    if [ "$sname" != "$num" ] && [ -n "$sname" ]; then
+      label="${num}: ${sname}"
+    else
+      label="${num}"
+    fi
+
+    path=$(echo "$path" | sed "s|^$HOME|~|")
+    if [ ${#path} -gt 40 ]; then
+      path="…${path: -39}"
+    fi
+
+    marker="  "
+    if [ "$wid" = "$current_window" ]; then
+      marker="▸ "
+    fi
+
+    favorite_marker="  "
+    if is_favorite "$wid"; then
+      favorite_marker="★ "
+    fi
+
+    usage_label=""
+    if [ -n "$usage" ]; then
+      usage_label=$(printf '\033[35m%s\033[0m  ' "$usage")
+    fi
+
+    printf "w:%s:%s\t%s%s%s\x1b[1;34m%s\x1b[0m  \x1b[33m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
+      "$sname" "$idx" "$marker" "$favorite_marker" "$usage_label" "$label" "$idx" "$name" "$path"
+  }
+
+  print_usage_section() {
+    title="$1"
+    since_seconds="$2"
+    before_seconds="$3"
+    listed_file="$4"
+
+    printf "h:%s\t\x1b[1;34m━━ %s ━━\x1b[0m\n" "$title" "$title"
+    [ -x "$_window_usage_bin" ] || return 0
+
+    "$_window_usage_bin" report "$since_seconds" "$before_seconds" | while IFS="$SEP" read -r wid seconds; do
+      [ -n "${wid:-}" ] || continue
+      if grep -Fxq "$wid" "$listed_file" 2>/dev/null; then
+        continue
+      fi
+      print_window_by_id "$wid" "$(format_duration "$seconds")"
+      printf '%s\n' "$wid" >> "$listed_file"
+    done
+  }
+
+  if [ "$favorites_mode" = true ]; then
+    listed_file=$(mktemp)
+    trap 'rm -f "$listed_file"' EXIT
+
+    printf "h:favorites\t\x1b[1;34m━━ favorites ━━\x1b[0m\n"
+    tmux list-windows -a -F '#{window_id}' | while IFS= read -r wid; do
+      [ -n "$wid" ] || continue
+      if is_favorite "$wid"; then
+        print_window_by_id "$wid"
+        printf '%s\n' "$wid" >> "$listed_file"
+      fi
+    done
+
+    print_usage_section "today · last 12h" "$_favorites_today_seconds" 0 "$listed_file"
+    print_usage_section "older · last 7d" "$_favorites_older_seconds" "$_favorites_today_seconds" "$listed_file"
+    exit 0
+  fi
+
   tmux list-sessions -F "#{session_id}${SEP}#{session_name}" | sort | while IFS="$SEP" read -r sid sname; do
     num="${sid#\$}"
     if [ "$sname" != "$num" ] && [ -n "$sname" ]; then
@@ -87,7 +178,7 @@ if [ "${1:-}" = "--list" ]; then
       label="${num}"
     fi
 
-    if [ "$collapsed" = true ] && [ "$favorites_mode" != true ]; then
+    if [ "$collapsed" = true ]; then
       # Show only the active window per session, on one line
       tmux list-windows -t "$sname" -F "#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{window_id}${SEP}#{?window_active,*,}" | while IFS="$SEP" read -r idx name path wid active; do
         [ "$active" = "*" ] || continue
@@ -107,16 +198,12 @@ if [ "${1:-}" = "--list" ]; then
           "$sname" "$idx" "$marker" "$favorite_marker" "$label" "$name" "$path"
       done
     else
-      if [ "$favorites_mode" != true ]; then
-        printf "s:%s\t\x1b[1;34m━━ %s ━━\x1b[0m\n" "$sname" "$label"
-      fi
+      printf "s:%s\t\x1b[1;34m━━ %s ━━\x1b[0m\n" "$sname" "$label"
 
       tmux list-windows -t "$sname" -F "#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{window_id}${SEP}#{?window_active,*,}" | while IFS="$SEP" read -r idx name path wid active; do
         favorite_marker="  "
         if is_favorite "$wid"; then
           favorite_marker="★ "
-        elif [ "$favorites_mode" = true ]; then
-          continue
         fi
 
         path=$(echo "$path" | sed "s|^$HOME|~|")
@@ -129,13 +216,8 @@ if [ "${1:-}" = "--list" ]; then
           marker="▸ "
         fi
 
-        if [ "$favorites_mode" = true ]; then
-          printf "w:%s:%s\t%s%s\x1b[1;34m%s\x1b[0m  \x1b[33m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
-            "$sname" "$idx" "$marker" "$favorite_marker" "$label" "$idx" "$name" "$path"
-        else
-          printf "w:%s:%s\t%s%s\x1b[33m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
-            "$sname" "$idx" "$marker" "$favorite_marker" "$idx" "$name" "$path"
-        fi
+        printf "w:%s:%s\t%s%s\x1b[33m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
+          "$sname" "$idx" "$marker" "$favorite_marker" "$idx" "$name" "$path"
       done
     fi
   done

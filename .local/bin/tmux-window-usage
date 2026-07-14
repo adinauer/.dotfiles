@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Track tmux window usage with a sleep-aware heartbeat.
+
+set -euo pipefail
+
+PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
+STATE_DIR="${TMUX_WINDOW_USAGE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tmux-window-usage}"
+DB="$STATE_DIR/usage.sqlite"
+PID_FILE="$STATE_DIR/daemon.pid"
+LAST_TICK_FILE="$STATE_DIR/last_tick"
+HEARTBEAT_INTERVAL="${TMUX_WINDOW_USAGE_INTERVAL:-30}"
+SLEEP_GAP_CUTOFF="${TMUX_WINDOW_USAGE_SLEEP_CUTOFF:-90}"
+BUCKET_SECONDS="${TMUX_WINDOW_USAGE_BUCKET_SECONDS:-300}"
+DEFAULT_TODAY_SECONDS=$((12 * 60 * 60))
+DEFAULT_OLDER_SECONDS=$((7 * 24 * 60 * 60))
+
+mkdir -p "$STATE_DIR"
+
+sqlite() {
+  sqlite3 "$DB" "$@"
+}
+
+sql_escape() {
+  printf '%s' "$1" | sed "s/'/''/g"
+}
+
+q() {
+  printf "'%s'" "$(sql_escape "$1")"
+}
+
+init_db() {
+  command -v sqlite3 >/dev/null 2>&1 || {
+    echo "sqlite3 is required" >&2
+    exit 1
+  }
+
+  sqlite <<'SQL'
+CREATE TABLE IF NOT EXISTS usage_buckets (
+  server_key TEXT NOT NULL,
+  window_id TEXT NOT NULL,
+  bucket_start INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  session_name TEXT NOT NULL,
+  window_index TEXT NOT NULL,
+  window_name TEXT NOT NULL,
+  pane_current_path TEXT NOT NULL,
+  seconds INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (server_key, window_id, bucket_start)
+);
+
+CREATE TABLE IF NOT EXISTS live_windows (
+  server_key TEXT NOT NULL,
+  window_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  session_name TEXT NOT NULL,
+  window_index TEXT NOT NULL,
+  window_name TEXT NOT NULL,
+  pane_current_path TEXT NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (server_key, window_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_buckets_lookup
+  ON usage_buckets (server_key, bucket_start, window_id);
+SQL
+}
+
+server_key() {
+  tmux display-message -p '#{pid}' 2>/dev/null || printf 'unknown'
+}
+
+refresh_live_windows() {
+  local server now sep sql sid sname idx wid wname path
+  server=$(server_key)
+  now=$(date +%s)
+  sep=$'\t'
+  sql="BEGIN; DELETE FROM live_windows WHERE server_key = $(q "$server");"
+
+  while IFS="$sep" read -r sid sname idx wid wname path; do
+    [ -n "${wid:-}" ] || continue
+    sql+="INSERT OR REPLACE INTO live_windows (server_key, window_id, session_id, session_name, window_index, window_name, pane_current_path, last_seen_at) VALUES ($(q "$server"), $(q "$wid"), $(q "$sid"), $(q "$sname"), $(q "$idx"), $(q "$wname"), $(q "$path"), $now);"
+  done < <(tmux list-windows -a -F "#{session_id}${sep}#{session_name}${sep}#{window_index}${sep}#{window_id}${sep}#{window_name}${sep}#{pane_current_path}" 2>/dev/null || true)
+
+  sql+="COMMIT;"
+  printf '%s' "$sql" | sqlite3 "$DB"
+}
+
+attached_active_windows() {
+  local sep session
+  sep=$'\t'
+
+  tmux list-clients -F '#{client_session}' 2>/dev/null \
+    | sort -u \
+    | while IFS= read -r session; do
+        [ -n "$session" ] || continue
+        tmux display-message -t "$session:" -p "#{session_id}${sep}#{session_name}${sep}#{window_index}${sep}#{window_id}${sep}#{window_name}${sep}#{pane_current_path}" 2>/dev/null || true
+      done \
+    | awk -F "$sep" 'NF >= 4 && !seen[$4]++'
+}
+
+tick() {
+  init_db
+  refresh_live_windows
+
+  local now last delta bucket server sep sql sid sname idx wid wname path active_windows
+  now=$(date +%s)
+  last=0
+  if [ -f "$LAST_TICK_FILE" ]; then
+    last=$(cat "$LAST_TICK_FILE" 2>/dev/null || printf '0')
+  fi
+  printf '%s\n' "$now" > "$LAST_TICK_FILE"
+
+  if ! [[ "$last" =~ ^[0-9]+$ ]]; then
+    return 0
+  fi
+
+  delta=$((now - last))
+  if [ "$last" -le 0 ] || [ "$delta" -le 0 ]; then
+    return 0
+  fi
+
+  # If the heartbeat stopped for longer than the cutoff, assume sleep/suspend and
+  # do not credit the gap to any window.
+  if [ "$delta" -gt "$SLEEP_GAP_CUTOFF" ]; then
+    return 0
+  fi
+
+  active_windows=$(attached_active_windows)
+  [ -n "$active_windows" ] || return 0
+
+  server=$(server_key)
+  bucket=$((now / BUCKET_SECONDS * BUCKET_SECONDS))
+  sep=$'\t'
+  sql="BEGIN;"
+
+  while IFS="$sep" read -r sid sname idx wid wname path; do
+    [ -n "${wid:-}" ] || continue
+    sql+="INSERT INTO usage_buckets (server_key, window_id, bucket_start, session_id, session_name, window_index, window_name, pane_current_path, seconds, updated_at) VALUES ($(q "$server"), $(q "$wid"), $bucket, $(q "$sid"), $(q "$sname"), $(q "$idx"), $(q "$wname"), $(q "$path"), $delta, $now) ON CONFLICT(server_key, window_id, bucket_start) DO UPDATE SET session_id = excluded.session_id, session_name = excluded.session_name, window_index = excluded.window_index, window_name = excluded.window_name, pane_current_path = excluded.pane_current_path, seconds = usage_buckets.seconds + excluded.seconds, updated_at = excluded.updated_at;"
+  done <<< "$active_windows"
+
+  sql+="COMMIT;"
+  printf '%s' "$sql" | sqlite3 "$DB"
+}
+
+report() {
+  init_db
+
+  local since before now lower upper server
+  since="${1:-$DEFAULT_TODAY_SECONDS}"
+  before="${2:-0}"
+  now=$(date +%s)
+  lower=$((now - since))
+  upper=$((now - before))
+  server=$(server_key)
+
+  sqlite -separator $'\t' \
+    "SELECT u.window_id, SUM(u.seconds) AS total_seconds
+       FROM usage_buckets u
+       JOIN live_windows l
+         ON l.server_key = u.server_key
+        AND l.window_id = u.window_id
+      WHERE u.server_key = $(q "$server")
+        AND u.bucket_start >= $lower
+        AND u.bucket_start < $upper
+      GROUP BY u.window_id
+      HAVING total_seconds > 0
+      ORDER BY total_seconds DESC
+      LIMIT 50;"
+}
+
+prune() {
+  init_db
+  local cutoff
+  cutoff=$(($(date +%s) - ${1:-$((30 * 24 * 60 * 60))}))
+  sqlite "DELETE FROM usage_buckets WHERE bucket_start < $cutoff;"
+}
+
+daemon() {
+  init_db
+
+  if [ -f "$PID_FILE" ]; then
+    local old_pid
+    old_pid=$(cat "$PID_FILE" 2>/dev/null || true)
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+      exit 0
+    fi
+  fi
+
+  printf '%s\n' "$$" > "$PID_FILE"
+  trap 'rm -f "$PID_FILE"' EXIT INT TERM
+
+  while :; do
+    tick || true
+    sleep "$HEARTBEAT_INTERVAL"
+  done
+}
+
+case "${1:-}" in
+  daemon)
+    daemon
+    ;;
+  tick)
+    tick
+    ;;
+  report)
+    shift
+    report "$@"
+    ;;
+  prune)
+    shift
+    prune "$@"
+    ;;
+  *)
+    cat <<EOF
+Usage: $(basename "$0") COMMAND
+
+Commands:
+  daemon              Start the 30s sleep-aware heartbeat daemon
+  tick                Record one heartbeat
+  report [since] [before]
+                      Print window_id and seconds for live windows
+                      Defaults: since=12h, before=0
+  prune [seconds]     Delete usage older than the cutoff, default 30d
+EOF
+    ;;
+esac
