@@ -82,6 +82,9 @@ if [ "${1:-}" = "--list" ]; then
   current_window=$(tmux display-message -p '#{window_id}')
   # Use TAB as field separator — window/session names can legitimately contain '|'
   SEP=$'\t'
+  _live_windows_file=$(mktemp)
+  tmux list-windows -a -F "#{window_id}${SEP}#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}" > "$_live_windows_file"
+  trap 'rm -f "$_live_windows_file"' EXIT
 
   format_duration() {
     seconds="${1:-0}"
@@ -95,7 +98,7 @@ if [ "${1:-}" = "--list" ]; then
   print_window_by_id() {
     wid="$1"
     usage="${2:-}"
-    metadata=$(tmux display-message -t "$wid" -p "#{window_id}${SEP}#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}" 2>/dev/null || true)
+    metadata=$(awk -F "$SEP" -v wid="$wid" '$1 == wid {print; exit}' "$_live_windows_file")
     [ -n "$metadata" ] || return 1
 
     IFS="$SEP" read -r actual_wid sid sname idx name path <<EOF
@@ -136,14 +139,13 @@ EOF
 
   print_usage_section() {
     title="$1"
-    since_seconds="$2"
-    before_seconds="$3"
+    section="$2"
+    usage_file="$3"
     listed_file="$4"
 
     printf "h:%s\t\x1b[1;34m━━ %s ━━\x1b[0m\n" "$title" "$title"
-    [ -x "$_window_usage_bin" ] || return 0
 
-    TMUX_WINDOW_USAGE_SKIP_REFRESH=1 "$_window_usage_bin" report "$since_seconds" "$before_seconds" | while IFS="$SEP" read -r wid seconds; do
+    awk -F "$SEP" -v section="$section" '$1 == section {print $2 "\t" $3}' "$usage_file" | while IFS="$SEP" read -r wid seconds; do
       [ -n "${wid:-}" ] || continue
       if grep -Fxq "$wid" "$listed_file" 2>/dev/null; then
         continue
@@ -155,23 +157,104 @@ EOF
   }
 
   if [ "$favorites_mode" = true ]; then
-    listed_file=$(mktemp)
-    trap 'rm -f "$listed_file"' EXIT
+    usage_file=$(mktemp)
+    trap 'rm -f "$_live_windows_file" "$usage_file"' EXIT
 
-    [ -x "$_window_usage_bin" ] && "$_window_usage_bin" refresh-liveness >/dev/null 2>&1 || true
+    if [ -x "$_window_usage_bin" ]; then
+      TMUX_WINDOW_USAGE_SKIP_REFRESH=1 "$_window_usage_bin" sections "$_favorites_today_seconds" "$_favorites_older_seconds" > "$usage_file" || true
+      "$_window_usage_bin" refresh-liveness >/dev/null 2>&1 &
+    fi
 
-    printf "h:favorites\t\x1b[1;34m━━ favorites ━━\x1b[0m\n"
-    tmux list-windows -a -F '#{window_id}' | while IFS= read -r wid; do
-      [ -n "$wid" ] || continue
-      if is_favorite "$wid"; then
-        if print_window_by_id "$wid"; then
-          printf '%s\n' "$wid" >> "$listed_file"
-        fi
-      fi
-    done
+    awk -F "$SEP" \
+      -v current_window="$current_window" \
+      -v home="$HOME" \
+      -v favorites_file="$_favorites_file" \
+      -v usage_file="$usage_file" '
+      function color(code, text) { return sprintf("%c[%sm%s%c[0m", 27, code, text, 27) }
+      function short_path(path) {
+        sub("^" home, "~", path)
+        if (length(path) > 40) {
+          path = "…" substr(path, length(path) - 38)
+        }
+        return path
+      }
+      function duration(seconds) {
+        seconds += 0
+        if (seconds >= 3600) {
+          return sprintf("%dh%02dm", int(seconds / 3600), int((seconds % 3600) / 60))
+        }
+        return sprintf("%dm", int((seconds + 59) / 60))
+      }
+      function session_label(sid, sname, num) {
+        num = sid
+        sub(/^\$/, "", num)
+        if (sname != num && sname != "") {
+          return num ": " sname
+        }
+        return num
+      }
+      function print_header(key, title) {
+        printf "h:%s\t%s\n", key, color("1;34", "━━ " title " ━━")
+      }
+      function print_window(wid, usage, skip_favorites, marker, favorite_marker, usage_label, label, path) {
+        if (!(wid in live) || (skip_favorites && (wid in favorite))) {
+          return
+        }
+        marker = (wid == current_window) ? "▸ " : "  "
+        favorite_marker = (wid in favorite) ? "★ " : "  "
+        usage_label = usage == "" ? "" : color("35", duration(usage)) "  "
+        label = session_label(session_id[wid], session_name[wid])
+        path = short_path(pane_current_path[wid])
+        printf "w:%s:%s\t%s%s%s%s  %s  %s  %s\n", \
+          session_name[wid], window_index[wid], marker, favorite_marker, usage_label, \
+          color("1;34", label), color("33", window_index[wid]), color("97", window_name[wid]), color("36", path)
+      }
+      FILENAME == favorites_file {
+        if ($1 != "") favorite[$1] = 1
+        next
+      }
+      FILENAME == usage_file {
+        section = $1
+        usage_window[section, ++usage_count[section]] = $2
+        usage_seconds[section, $2] = $3
+        next
+      }
+      {
+        wid = $1
+        live[wid] = 1
+        live_order[++live_count] = wid
+        session_id[wid] = $2
+        session_name[wid] = $3
+        window_index[wid] = $4
+        window_name[wid] = $5
+        pane_current_path[wid] = $6
+      }
+      END {
+        print_header("favorites", "favorites")
+        for (i = 1; i <= live_count; i++) {
+          wid = live_order[i]
+          if (wid in favorite) print_window(wid, "", 0)
+        }
 
-    print_usage_section "today · last 12h" "$_favorites_today_seconds" 0 "$listed_file"
-    print_usage_section "older · last 7d" "$_favorites_older_seconds" "$_favorites_today_seconds" "$listed_file"
+        print_header("today · last 12h", "today · last 12h")
+        for (i = 1; i <= usage_count["today"]; i++) {
+          wid = usage_window["today", i]
+          print_window(wid, usage_seconds["today", wid], 1)
+        }
+
+        print_header("previous working day", "previous working day")
+        for (i = 1; i <= usage_count["previous"]; i++) {
+          wid = usage_window["previous", i]
+          print_window(wid, usage_seconds["previous", wid], 1)
+        }
+
+        print_header("older · last 7d", "older · last 7d")
+        for (i = 1; i <= usage_count["older"]; i++) {
+          wid = usage_window["older", i]
+          print_window(wid, usage_seconds["older", wid], 1)
+        }
+      }
+    ' "$_favorites_file" "$usage_file" "$_live_windows_file"
     exit 0
   fi
 

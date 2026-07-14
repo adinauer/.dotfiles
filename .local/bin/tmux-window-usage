@@ -170,6 +170,67 @@ report() {
       LIMIT 50;"
 }
 
+sections() {
+  init_db
+  if [ "${TMUX_WINDOW_USAGE_SKIP_REFRESH:-}" != 1 ]; then
+    refresh_window_liveness
+  fi
+
+  local today_seconds older_seconds now today_lower older_lower server
+  today_seconds="${1:-$DEFAULT_TODAY_SECONDS}"
+  older_seconds="${2:-$DEFAULT_OLDER_SECONDS}"
+  now=$(date +%s)
+  today_lower=$((now - today_seconds))
+  older_lower=$((now - older_seconds))
+  server=$(server_key)
+
+  sqlite -separator $'\t' \
+    "WITH previous_anchor AS (
+       SELECT MAX(bucket_start) AS anchor
+         FROM usage_buckets
+        WHERE server_key = $(q "$server")
+          AND alive = 1
+          AND bucket_start < $today_lower
+          AND seconds > 0
+     ),
+     grouped AS (
+       SELECT 'today' AS section,
+              window_id,
+              SUM(seconds) AS total_seconds
+         FROM usage_buckets
+        WHERE server_key = $(q "$server")
+          AND alive = 1
+          AND bucket_start >= $today_lower
+          AND bucket_start < $now
+        GROUP BY window_id
+       UNION ALL
+       SELECT 'previous' AS section,
+              window_id,
+              SUM(seconds) AS total_seconds
+         FROM usage_buckets, previous_anchor
+        WHERE server_key = $(q "$server")
+          AND alive = 1
+          AND anchor IS NOT NULL
+          AND bucket_start >= anchor - 86400
+          AND bucket_start <= anchor
+        GROUP BY window_id
+       UNION ALL
+       SELECT 'older' AS section,
+              window_id,
+              SUM(seconds) AS total_seconds
+         FROM usage_buckets
+        WHERE server_key = $(q "$server")
+          AND alive = 1
+          AND bucket_start >= $older_lower
+          AND bucket_start < $today_lower
+        GROUP BY window_id
+     )
+     SELECT section, window_id, total_seconds
+       FROM grouped
+      WHERE total_seconds > 0
+      ORDER BY CASE section WHEN 'today' THEN 0 WHEN 'previous' THEN 1 ELSE 2 END, total_seconds DESC;"
+}
+
 prune() {
   init_db
   local cutoff
@@ -209,6 +270,10 @@ case "${1:-}" in
     shift
     report "$@"
     ;;
+  sections)
+    shift
+    sections "$@"
+    ;;
   refresh-liveness)
     init_db
     refresh_window_liveness
@@ -226,6 +291,8 @@ Commands:
   tick                Record one heartbeat
   report [since] [before]
                       Print window_id and seconds for alive windows
+  sections [today] [older]
+                      Print section, window_id, and seconds for today/older
   refresh-liveness    Mark usage for closed windows as not alive
                       Defaults: since=12h, before=0
   prune [seconds]     Delete usage older than the cutoff, default 30d
