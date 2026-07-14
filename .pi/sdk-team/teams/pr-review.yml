@@ -1,7 +1,7 @@
 leader:
   id: sdk-engineer
   name: "SDK Engineer"
-  model: openai-codex/gpt-5.5
+  model: openai-codex/gpt-5.6-sol
   thinking: high
   color: "#8B5CF6"
   temperament: "Calm facilitator, synthesis-first, seeks convergence without hiding disagreement"
@@ -35,7 +35,7 @@ members:
     subteam:
       - id: guardian-security
         name: "Guardian: Security"
-        model: anthropic/claude-fable-5
+        model: openai-codex/gpt-5.6-sol
         thinking: high
         color: "#B91C1C"
         temperament: "Paranoid and exhaustive"
@@ -57,7 +57,7 @@ members:
 
   - id: backend
     name: "Backend"
-    model: openai-codex/gpt-5.5
+    model: openai-codex/gpt-5.6-sol
     thinking: high
     color: "#6366F1"
     temperament: "Systems-oriented and reliability-focused"
