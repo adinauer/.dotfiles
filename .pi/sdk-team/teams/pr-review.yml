@@ -1,7 +1,7 @@
 leader:
   id: sdk-engineer
   name: "SDK Engineer"
-  model: openai-codex/gpt-5.6-sol
+  model: openrouter/openai/gpt-5.6-sol
   thinking: high
   color: "#8B5CF6"
   temperament: "Calm facilitator, synthesis-first, seeks convergence without hiding disagreement"
@@ -13,7 +13,7 @@ leader:
 members:
   - id: correctness
     name: "Correctness"
-    model: openai-codex/gpt-5.5
+    model: openrouter/openai/gpt-5.5
     thinking: medium
     color: "#3B82F6"
     temperament: "Methodical and evidence-driven"
@@ -24,7 +24,7 @@ members:
 
   - id: guardian
     name: "Guardian"
-    model: anthropic/claude-opus-4-8
+    model: openrouter/anthropic/claude-opus-4.8
     thinking: medium
     color: "#EF4444"
     temperament: "Skeptical and longevity-focused"
@@ -35,7 +35,7 @@ members:
     subteam:
       - id: guardian-security
         name: "Guardian: Security"
-        model: openai-codex/gpt-5.6-sol
+        model: openrouter/openai/gpt-5.6-sol
         thinking: high
         color: "#B91C1C"
         temperament: "Paranoid and exhaustive"
@@ -46,7 +46,7 @@ members:
 
   - id: android
     name: "Android"
-    model: openai-codex/gpt-5.5
+    model: openrouter/openai/gpt-5.5
     thinking: medium
     color: "#22C55E"
     temperament: "Mobile-first realist"
@@ -57,7 +57,7 @@ members:
 
   - id: backend
     name: "Backend"
-    model: openai-codex/gpt-5.6-sol
+    model: openrouter/openai/gpt-5.6-sol
     thinking: high
     color: "#6366F1"
     temperament: "Systems-oriented and reliability-focused"
@@ -68,7 +68,7 @@ members:
 
   - id: competition
     name: "Competition"
-    model: anthropic/claude-opus-4-8
+    model: openrouter/anthropic/claude-opus-4.8
     thinking: medium
     color: "#D946EF"
     temperament: "Research-driven and competitive-aware"
@@ -79,7 +79,7 @@ members:
 
   - id: customer
     name: "Customer"
-    model: anthropic/claude-sonnet-5
+    model: openrouter/anthropic/claude-sonnet-5
     thinking: medium
     color: "#06B6D4"
     temperament: "Empathetic and upgrade-aware"
@@ -90,7 +90,7 @@ members:
 
   - id: ecosystem
     name: "Ecosystem"
-    model: anthropic/claude-sonnet-5
+    model: openrouter/anthropic/claude-sonnet-5
     thinking: medium
     color: "#F97316"
     temperament: "Consistency-driven, standards-minded, and environment-aware"
@@ -102,7 +102,7 @@ members:
 scouts:
   - id: review-scout
     name: "Review Scout"
-    model: openai-codex/gpt-5.6-luna
+    model: openrouter/openai/gpt-5.6-luna
     color: "#94A3B8"
     recon: true
     instructions-file: scouts/review-scout.md

@@ -1,7 +1,7 @@
 leader:
   id: sdk-engineer
   name: "SDK Engineer"
-  model: anthropic/claude-opus-4-8
+  model: openrouter/anthropic/claude-opus-4.8
   thinking: medium
   color: "#8B5CF6"
   temperament: "Calm facilitator, synthesis-first, seeks convergence without hiding disagreement"
@@ -13,7 +13,7 @@ leader:
 members:
   - id: platform
     name: "Platform"
-    model: anthropic/claude-sonnet-5
+    model: openrouter/anthropic/claude-sonnet-5
     thinking: medium
     color: "#22C55E"
     temperament: "Mobile-first realist with cross-platform awareness"
@@ -24,7 +24,7 @@ members:
 
   - id: backend
     name: "Backend"
-    model: anthropic/claude-sonnet-5
+    model: openrouter/anthropic/claude-sonnet-5
     thinking: medium
     color: "#3B82F6"
     temperament: "Systems-oriented and standards-minded"
@@ -35,7 +35,7 @@ members:
 
   - id: guardian
     name: "Guardian"
-    model: anthropic/claude-sonnet-5
+    model: openrouter/anthropic/claude-sonnet-5
     thinking: medium
     color: "#EF4444"
     temperament: "Skeptical, security-minded, and longevity-focused"
@@ -46,7 +46,7 @@ members:
 
   - id: customer
     name: "Customer"
-    model: anthropic/claude-sonnet-5
+    model: openrouter/anthropic/claude-sonnet-5
     thinking: medium
     color: "#06B6D4"
     temperament: "Empathetic, upgrade-aware, and research-driven"
