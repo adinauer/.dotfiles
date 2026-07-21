@@ -1691,19 +1691,15 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
       const teamFile = await loadTeamFile(cfg, activeTeamName);
       activeTeamPreview = resolveTeam(cfg, teamFile);
       const sourceNote = initialTeam.source === "env" ? ` (${TEAM_ENV_VAR}=${activeTeamName})` : "";
-      ctx.ui.notify(`sdk-team extension loaded${sourceNote}.`, "info");
+      ctx.ui.notify(`sdk-team extension loaded${sourceNote}. Use /team-begin <brief-path> or /team-review <pr-number-or-url> to start.`, "info");
       updateReadyWidget(cfg, activeTeamPreview, ctx);
     } catch (e: any) {
       ctx.ui.notify(`sdk-team config error: ${e?.message || String(e)}`, "error");
     }
   });
 
-  pi.on("input", async (event, ctx) => {
-    if (event.source === "extension") return { action: "continue" };
-    if (event.text.trim().startsWith("/")) return { action: "continue" };
-    if (state) return { action: "continue" };
-    ctx.ui.notify("sdk-team mode: use /team-begin <brief-path> or /team-review <pr-number-or-url> to start.", "warning");
-    return { action: "handled" };
+  pi.on("input", async () => {
+    return { action: "continue" };
   });
 
   pi.on("before_agent_start", async (event) => {
