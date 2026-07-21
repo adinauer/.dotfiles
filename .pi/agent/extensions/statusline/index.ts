@@ -2,7 +2,7 @@
  * Status Line Extension for pi
  *
  * Replicates Claude Code-style status bar showing:
- * Line 1: cwd | branch -> base | [████░░░░] ctx%
+ * Line 1: cwd | branch -> base | [████░░░░] ctx% (context window)
  * Line 2: #PR title | state | review | CI (if PR exists)
  * Line 3: model | thinking | cost | session
  */
@@ -39,6 +39,49 @@ export default function (pi: ExtensionAPI) {
 
 	function formatCost(cost: number): string {
 		return `$${cost.toFixed(2)}`;
+	}
+
+	function formatContextWindow(tokens: number): string {
+		if (tokens >= 1_000_000) {
+			const millions = tokens / 1_000_000;
+			return `${Number.isInteger(millions) ? millions.toFixed(0) : millions.toFixed(1)}M`;
+		}
+		if (tokens >= 1_000) {
+			return `${Math.round(tokens / 1_000)}k`;
+		}
+		return `${tokens}`;
+	}
+
+	function formatRelativeTime(timestamp: unknown, now = Date.now()): string | null {
+		if (timestamp == null) return null;
+		const time = typeof timestamp === "number" ? timestamp : new Date(String(timestamp)).getTime();
+		if (!Number.isFinite(time)) return null;
+
+		const seconds = Math.max(0, Math.floor((now - time) / 1000));
+		if (seconds < 60) return "now";
+		const minutes = Math.floor(seconds / 60);
+		if (minutes < 60) return `${minutes}m`;
+		const hours = Math.floor(minutes / 60);
+		if (hours < 24) return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
+		const days = Math.floor(hours / 24);
+		if (days < 7) return `${days}d${hours % 24}h`;
+		if (days < 30) return `${days}d`;
+		return new Date(time).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+	}
+
+	function getLastInteractionTimes(ctx: any): { user: unknown; assistant: unknown } {
+		const entries = ctx.sessionManager.getEntries();
+		let user: unknown = null;
+		let assistant: unknown = null;
+
+		for (let i = entries.length - 1; i >= 0 && (!user || !assistant); i--) {
+			const entry = entries[i];
+			if (entry.type !== "message" || !entry.message) continue;
+			if (!user && entry.message.role === "user") user = entry.timestamp;
+			if (!assistant && entry.message.role === "assistant") assistant = entry.timestamp;
+		}
+
+		return { user, assistant };
 	}
 
 	function recomputeSessionMetrics(ctx: {
@@ -138,9 +181,13 @@ export default function (pi: ExtensionAPI) {
 				// Git branch changed — refetch in background
 				fetchGitInfo(ctx.cwd).then(() => tui.requestRender());
 			});
+			const relativeTimeRenderInterval = setInterval(() => tui.requestRender(), 60_000);
 
 			return {
-				dispose: unsub,
+				dispose() {
+					unsub();
+					clearInterval(relativeTimeRenderInterval);
+				},
 				invalidate() {},
 				render(width: number): string[] {
 					const lines: string[] = [];
@@ -169,10 +216,11 @@ export default function (pi: ExtensionAPI) {
 					const filled = Math.min(Math.round((ctxPct * barWidth) / 100), barWidth);
 					const empty = barWidth - filled;
 					const barColor = ctxPct >= 80 ? "error" : ctxPct >= 60 ? "warning" : "dim";
+					const contextLabel = contextWindow > 0 ? `${ctxPct}% (${formatContextWindow(contextWindow)})` : `${ctxPct}%`;
 					const bar =
 						theme.fg(barColor as any, "[" + "█".repeat(filled) + "░".repeat(empty) + "]") +
 						" " +
-						theme.fg("dim", `${ctxPct}%`);
+						theme.fg("dim", contextLabel);
 					const extensionStatus = Array.from(footerData.getExtensionStatuses().entries())
 						.sort(([a], [b]) => a.localeCompare(b))
 						.map(([, text]) => sanitizeStatusText(text))
@@ -252,6 +300,19 @@ export default function (pi: ExtensionAPI) {
 					const metaParts: string[] = [];
 					if (shortSession) {
 						metaParts.push(theme.fg("dim", shortSession));
+					}
+					const interactionTimes = getLastInteractionTimes(ctx);
+					const lastUser = formatRelativeTime(interactionTimes.user);
+					const lastAssistant = formatRelativeTime(interactionTimes.assistant);
+					if (lastUser || lastAssistant) {
+						metaParts.push(
+							theme.fg(
+								"dim",
+								[lastUser ? `🧑 ${lastUser}` : null, lastAssistant ? `🤖 ${lastAssistant}` : null]
+									.filter(Boolean)
+									.join(" ")
+							)
+						);
 					}
 					metaParts.push(
 						theme.fg("muted", modelText),
