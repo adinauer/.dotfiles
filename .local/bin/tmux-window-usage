@@ -65,6 +65,10 @@ server_key() {
   tmux display-message -p '#{pid}' 2>/dev/null || printf 'unknown'
 }
 
+is_screen_locked() {
+  ioreg -n Root -d1 2>/dev/null | grep -Eq '(CGSSessionScreenIsLocked|IOConsoleLocked).*Yes'
+}
+
 refresh_window_liveness() {
   local server live_ids in_list sql wid
   server=$(server_key)
@@ -110,6 +114,10 @@ tick() {
     last=$(cat "$LAST_TICK_FILE" 2>/dev/null || printf '0')
   fi
   printf '%s\n' "$now" > "$LAST_TICK_FILE"
+
+  if is_screen_locked; then
+    return 0
+  fi
 
   if ! [[ "$last" =~ ^[0-9]+$ ]]; then
     return 0
