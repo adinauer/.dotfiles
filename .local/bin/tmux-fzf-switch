@@ -6,9 +6,12 @@ set -euo pipefail
 
 SELF="$(realpath "$0")"
 _favorites_file="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-fzf-switch/favorites"
+_recently_finished_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-fzf-switch/recently-finished"
 _window_usage_bin="${TMUX_WINDOW_USAGE_BIN:-$HOME/.local/bin/tmux-window-usage}"
 _favorites_today_seconds="${TMUX_FZF_TODAY_SECONDS:-43200}"
 _favorites_older_seconds="${TMUX_FZF_OLDER_SECONDS:-604800}"
+_recently_finished_seconds="${TMUX_FZF_RECENTLY_FINISHED_SECONDS:-43200}"
+_recently_finished_limit="${TMUX_FZF_RECENTLY_FINISHED_LIMIT:-10}"
 
 ensure_favorites_file() {
   mkdir -p "$(dirname "$_favorites_file")"
@@ -158,18 +161,39 @@ EOF
 
   if [ "$favorites_mode" = true ]; then
     usage_file=$(mktemp)
-    trap 'rm -f "$_live_windows_file" "$usage_file"' EXIT
+    recently_finished_file=$(mktemp)
+    trap 'rm -f "$_live_windows_file" "$usage_file" "$recently_finished_file"' EXIT
 
     if [ -x "$_window_usage_bin" ]; then
       TMUX_WINDOW_USAGE_SKIP_REFRESH=1 "$_window_usage_bin" sections "$_favorites_today_seconds" "$_favorites_older_seconds" > "$usage_file" || true
       "$_window_usage_bin" refresh-liveness >/dev/null 2>&1 &
     fi
 
+    mkdir -p "$_recently_finished_dir"
+    now=$(date +%s)
+    for marker in "$_recently_finished_dir"/*; do
+      [ -f "$marker" ] || continue
+      pane_id="%${marker##*/}"
+      finished_at=$(cat "$marker" 2>/dev/null || true)
+      if ! [[ "$finished_at" =~ ^[0-9]+$ ]] \
+        || [ $((now - finished_at)) -gt "$_recently_finished_seconds" ] \
+        || ! wid=$(tmux display-message -p -t "$pane_id" '#{window_id}' 2>/dev/null); then
+        rm -f "$marker"
+        continue
+      fi
+      printf '%s\t%s\n' "$wid" "$finished_at"
+    done \
+      | sort -t "$SEP" -k2,2nr \
+      | awk -F "$SEP" '!seen[$1]++' \
+      | head -n "$_recently_finished_limit" > "$recently_finished_file"
+
     awk -F "$SEP" \
       -v current_window="$current_window" \
       -v home="$HOME" \
       -v favorites_file="$_favorites_file" \
-      -v usage_file="$usage_file" '
+      -v recently_finished_file="$recently_finished_file" \
+      -v usage_file="$usage_file" \
+      -v now="$now" '
       function color(code, text) { return sprintf("%c[%sm%s%c[0m", 27, code, text, 27) }
       function short_path(path) {
         sub("^" home, "~", path)
@@ -184,6 +208,12 @@ EOF
           return sprintf("%dh%02dm", int(seconds / 3600), int((seconds % 3600) / 60))
         }
         return sprintf("%dm", int((seconds + 59) / 60))
+      }
+      function age(seconds) {
+        seconds += 0
+        if (seconds < 60) return "now"
+        if (seconds < 3600) return sprintf("%dm", int(seconds / 60))
+        return sprintf("%dh%02dm", int(seconds / 3600), int((seconds % 3600) / 60))
       }
       function session_label(sid, sname, num) {
         num = sid
@@ -215,7 +245,7 @@ EOF
         }
         marker = (wid == current_window) ? "▸ " : "  "
         favorite_marker = (wid in favorite) ? "★ " : "  "
-        usage_label = usage == "" ? "" : color("35", duration(usage)) "  "
+        usage_label = usage == "" ? "" : color("35", usage ~ /^[0-9]+$/ ? duration(usage) : usage) "  "
         label = session_label(session_id[wid], session_name[wid])
         path = short_path(pane_current_path[wid])
         meter = usage_meter(wid)
@@ -225,6 +255,11 @@ EOF
       }
       FILENAME == favorites_file {
         if ($1 != "") favorite[$1] = 1
+        next
+      }
+      FILENAME == recently_finished_file {
+        recently_finished_window[++recently_finished_count] = $1
+        recently_finished_at[$1] = $2
         next
       }
       FILENAME == usage_file {
@@ -248,6 +283,12 @@ EOF
         pane_current_path[wid] = $6
       }
       END {
+        print_header("recently finished", "recently finished")
+        for (i = 1; i <= recently_finished_count; i++) {
+          wid = recently_finished_window[i]
+          print_window(wid, age(now - recently_finished_at[wid]), 0)
+        }
+
         print_header("favorites", "favorites")
         for (i = 1; i <= live_count; i++) {
           wid = live_order[i]
@@ -272,7 +313,7 @@ EOF
           print_window(wid, usage_seconds["older", wid], 1)
         }
       }
-    ' "$_favorites_file" "$usage_file" "$_live_windows_file"
+    ' "$_favorites_file" "$recently_finished_file" "$usage_file" "$_live_windows_file"
     exit 0
   fi
 
