@@ -38,6 +38,10 @@ Look there first — do NOT `find` across the entire home directory. Use:
 find /Users/adinauer/dev/obsidian/Sentry/Features -name '<filename>' -type f
 ```
 
+## File Links
+
+- When referencing a local file for the user to open, format it as a Markdown link whose target is an absolute `file://` URL, for example: `[plan.md](file:///absolute/path/to/plan.md)`.
+
 ## Git
 
 - **Never use `git push --force` or `git push --force-with-lease`.**
