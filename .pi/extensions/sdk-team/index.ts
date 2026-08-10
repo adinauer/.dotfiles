@@ -1873,6 +1873,15 @@ export default function sdkTeamExtension(pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("interactive-review-walkthrough", {
+    description: "Walk through review findings interactively and record decisions in the review file",
+    handler: async () => {
+      pi.sendUserMessage(
+        "Walk me through findings interactively, one by one. In the produced review.md or reviewN.md, write down further details we discover while going through them interactively. Also write down when something is discarded or ignored: keep the item in review.md, but add a note explaining why it is ignored, discarded, or irrelevant.",
+      );
+    },
+  });
+
   pi.registerCommand("team-wrap-now", {
     description: "Force wrap round and finalization",
     handler: async (_args, _ctx) => {
