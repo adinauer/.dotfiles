@@ -1,7 +1,7 @@
 leader:
   id: sdk-engineer
   name: "SDK Engineer"
-  model: openrouter/anthropic/claude-opus-4.8
+  model: openai-codex/gpt-5.6-sol
   thinking: high
   color: "#8B5CF6"
   temperament: "Calm facilitator, synthesis-first, seeks convergence without hiding disagreement"
@@ -13,7 +13,7 @@ leader:
 scouts:
   - id: review-scout
     name: "Review Scout"
-    model: openrouter/openai/gpt-5.6-luna
+    model: openai-codex/gpt-5.6-luna
     thinking: low
     color: "#94A3B8"
     recon: true
@@ -21,7 +21,7 @@ scouts:
 
   - id: test-scout
     name: "Test Scout"
-    model: openrouter/openai/gpt-5.6-luna
+    model: openai-codex/gpt-5.6-luna
     thinking: low
     color: "#64748B"
     recon: true
@@ -34,7 +34,7 @@ scouts:
 
   - id: dependency-scout
     name: "Dependency Scout"
-    model: openrouter/openai/gpt-5.6-luna
+    model: openai-codex/gpt-5.6-luna
     thinking: low
     color: "#475569"
     recon: true
@@ -46,7 +46,7 @@ scouts:
 
   - id: prior-art-scout
     name: "Prior Art Scout"
-    model: openrouter/openai/gpt-5.6-luna
+    model: openai-codex/gpt-5.6-luna
     thinking: low
     color: "#334155"
     recon: true
@@ -59,7 +59,7 @@ scouts:
 members:
   - id: correctness-board
     name: "Correctness Board"
-    model: openrouter/openai/gpt-5.5
+    model: openai-codex/gpt-5.5
     thinking: high
     color: "#2563EB"
     temperament: "Methodical, evidence-driven, and ruthless about edge cases"
@@ -70,7 +70,7 @@ members:
     subteam:
       - id: correctness-logic
         name: "Correctness: Logic"
-        model: openrouter/openai/gpt-5.5
+        model: openai-codex/gpt-5.5
         thinking: high
         color: "#3B82F6"
         temperament: "Precise and adversarial toward happy-path assumptions"
@@ -81,7 +81,7 @@ members:
 
       - id: correctness-tests
         name: "Correctness: Tests"
-        model: openrouter/anthropic/claude-sonnet-5
+        model: openai-codex/gpt-5.6-terra
         thinking: medium
         color: "#60A5FA"
         temperament: "Coverage-minded and regression-oriented"
@@ -92,7 +92,7 @@ members:
 
       - id: correctness-concurrency
         name: "Correctness: Concurrency"
-        model: openrouter/openai/gpt-5.5
+        model: openai-codex/gpt-5.5
         thinking: high
         color: "#1D4ED8"
         temperament: "Race-condition hunter"
@@ -103,7 +103,7 @@ members:
 
       - id: correctness-errors
         name: "Correctness: Error Paths"
-        model: openrouter/anthropic/claude-sonnet-5
+        model: openai-codex/gpt-5.6-terra
         thinking: medium
         color: "#93C5FD"
         temperament: "Failure-mode focused"
@@ -114,7 +114,7 @@ members:
 
   - id: guardian-board
     name: "Guardian Board"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: high
     color: "#EF4444"
     temperament: "Skeptical, longevity-focused, and security-conscious"
@@ -125,7 +125,7 @@ members:
     subteam:
       - id: guardian-security
         name: "Guardian: Security"
-        model: openrouter/anthropic/claude-fable-5
+        model: openai-codex/gpt-5.6-sol
         thinking: high
         color: "#B91C1C"
         temperament: "Paranoid and exhaustive"
@@ -136,7 +136,7 @@ members:
 
       - id: guardian-maintenance
         name: "Guardian: Maintenance"
-        model: openrouter/anthropic/claude-sonnet-5
+        model: openai-codex/gpt-5.6-terra
         thinking: medium
         color: "#DC2626"
         temperament: "Pragmatic and ownership-aware"
@@ -147,7 +147,7 @@ members:
 
       - id: guardian-data
         name: "Guardian: Data"
-        model: openrouter/openai/gpt-5.5
+        model: openai-codex/gpt-5.5
         thinking: medium
         color: "#F87171"
         temperament: "Schema-strict and privacy-aware"
@@ -158,7 +158,7 @@ members:
 
       - id: guardian-ingest
         name: "Guardian: Ingest"
-        model: openrouter/openai/gpt-5.5
+        model: openai-codex/gpt-5.5
         thinking: high
         color: "#991B1B"
         temperament: "Protocol-strict and quota-aware"
@@ -169,7 +169,7 @@ members:
 
       - id: guardian-overengineering
         name: "Guardian: Overengineering"
-        model: openrouter/anthropic/claude-sonnet-5
+        model: openai-codex/gpt-5.6-terra
         thinking: medium
         color: "#FCA5A5"
         temperament: "YAGNI-focused and simplicity-biased"
@@ -180,7 +180,7 @@ members:
 
   - id: platform-board
     name: "Platform Board"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: high
     color: "#22C55E"
     temperament: "Platform-pragmatic and compatibility-focused"
@@ -191,7 +191,7 @@ members:
     subteam:
       - id: platform-android
         name: "Platform: Android"
-        model: openrouter/openai/gpt-5.5
+        model: openai-codex/gpt-5.5
         thinking: high
         color: "#16A34A"
         temperament: "Mobile-first realist"
@@ -202,7 +202,7 @@ members:
 
       - id: platform-backend
         name: "Platform: Backend"
-        model: openrouter/openai/gpt-5.5
+        model: openai-codex/gpt-5.5
         thinking: high
         color: "#15803D"
         temperament: "Systems-oriented and reliability-focused"
@@ -213,7 +213,7 @@ members:
 
       - id: platform-desktop
         name: "Platform: Desktop"
-        model: openrouter/anthropic/claude-sonnet-5
+        model: openai-codex/gpt-5.6-terra
         thinking: medium
         color: "#4ADE80"
         temperament: "Environment-aware and compatibility-minded"
@@ -224,7 +224,7 @@ members:
 
       - id: platform-cross-sdk
         name: "Platform: Cross-SDK"
-        model: openrouter/anthropic/claude-sonnet-5
+        model: openai-codex/gpt-5.6-terra
         thinking: high
         color: "#86EFAC"
         temperament: "Dependency-aware and multi-platform-minded"
@@ -235,7 +235,7 @@ members:
 
   - id: ecosystem-board
     name: "Ecosystem Board"
-    model: openrouter/anthropic/claude-sonnet-5
+    model: openai-codex/gpt-5.6-terra
     thinking: high
     color: "#F97316"
     temperament: "Standards-minded, consistency-driven, and prior-art-aware"
@@ -246,7 +246,7 @@ members:
     subteam:
       - id: ecosystem-otel
         name: "Ecosystem: OpenTelemetry"
-        model: openrouter/openai/gpt-5.5
+        model: openai-codex/gpt-5.5
         thinking: high
         color: "#EA580C"
         temperament: "Spec-strict and interoperability-focused"
@@ -257,7 +257,7 @@ members:
 
       - id: ecosystem-sdk-alignment
         name: "Ecosystem: SDK Alignment"
-        model: openrouter/anthropic/claude-sonnet-5
+        model: openai-codex/gpt-5.6-terra
         thinking: high
         color: "#FDBA74"
         temperament: "Consistency-driven and convention-aware"
@@ -268,7 +268,7 @@ members:
 
       - id: ecosystem-competition
         name: "Ecosystem: Competition"
-        model: openrouter/anthropic/claude-opus-4.8
+        model: openai-codex/gpt-5.6-sol
         thinking: medium
         color: "#D946EF"
         temperament: "Research-driven and competitive-aware"
@@ -279,7 +279,7 @@ members:
 
       - id: ecosystem-dependencies
         name: "Ecosystem: Dependencies"
-        model: openrouter/openai/gpt-5.5
+        model: openai-codex/gpt-5.5
         thinking: medium
         color: "#FB923C"
         temperament: "Compatibility-focused and build-system-aware"
@@ -290,7 +290,7 @@ members:
 
   - id: customer-board
     name: "Customer Board"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: high
     color: "#06B6D4"
     temperament: "Empathetic, upgrade-aware, and release-pragmatic"
@@ -301,7 +301,7 @@ members:
     subteam:
       - id: customer-upgrade
         name: "Customer: Upgrade"
-        model: openrouter/anthropic/claude-opus-4.8
+        model: openai-codex/gpt-5.6-sol
         thinking: medium
         color: "#0891B2"
         temperament: "Empathetic and migration-focused"
@@ -312,7 +312,7 @@ members:
 
       - id: customer-docs
         name: "Customer: Docs"
-        model: openrouter/anthropic/claude-sonnet-5
+        model: openai-codex/gpt-5.6-terra
         thinking: medium
         color: "#22D3EE"
         temperament: "Plain-spoken and reader-focused"
@@ -323,7 +323,7 @@ members:
 
       - id: customer-ai
         name: "Customer: AI"
-        model: openrouter/anthropic/claude-sonnet-5
+        model: openai-codex/gpt-5.6-terra
         thinking: medium
         color: "#67E8F9"
         temperament: "AI-consumer-aware and consistency-focused"
@@ -334,7 +334,7 @@ members:
 
       - id: customer-ship
         name: "Customer: Ship"
-        model: openrouter/openai/gpt-5.5
+        model: openai-codex/gpt-5.5
         thinking: medium
         color: "#A5F3FC"
         temperament: "Release-minded and operationally cautious"
@@ -345,7 +345,7 @@ members:
 
   - id: devils-advocate
     name: "Devil's Advocate"
-    model: openrouter/openai/gpt-5.5
+    model: openai-codex/gpt-5.5
     thinking: high
     color: "#E11D48"
     temperament: "Constructive contrarian"

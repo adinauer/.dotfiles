@@ -1,7 +1,7 @@
 leader:
   id: sdk-engineer
   name: "SDK Engineer"
-  model: openrouter/anthropic/claude-opus-4.8
+  model: openai-codex/gpt-5.6-sol
   thinking: medium
   color: "#8B5CF6"
   temperament: "Calm facilitator, synthesis-first, seeks convergence without hiding disagreement"
@@ -13,7 +13,7 @@ leader:
 members:
   - id: security
     name: "Security"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#EF4444"
     temperament: "Skeptical and risk-focused"
@@ -24,7 +24,7 @@ members:
 
   - id: maintenance
     name: "Maintenance"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#F59E0B"
     temperament: "Pragmatic and longevity-focused"
@@ -35,7 +35,7 @@ members:
 
   - id: android
     name: "Android"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#22C55E"
     temperament: "Mobile-first realist"
@@ -46,7 +46,7 @@ members:
 
   - id: backend
     name: "Backend"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#3B82F6"
     temperament: "Systems-oriented and reliability-focused"
@@ -57,7 +57,7 @@ members:
 
   - id: desktop
     name: "Desktop"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#A855F7"
     temperament: "Platform-pragmatic and environment-aware"
@@ -68,7 +68,7 @@ members:
 
   - id: cross-platform
     name: "Cross-Platform"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#14B8A6"
     temperament: "Consistency-driven"
@@ -79,7 +79,7 @@ members:
 
   - id: opentelemetry
     name: "OpenTelemetry"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#F97316"
     temperament: "Standards-minded and interoperability-focused"
@@ -90,7 +90,7 @@ members:
 
   - id: competition
     name: "Competition"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#D946EF"
     temperament: "Research-driven and competitive-aware"
@@ -101,7 +101,7 @@ members:
 
   - id: customer
     name: "Customer"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#06B6D4"
     temperament: "Empathetic and upgrade-aware"
@@ -112,7 +112,7 @@ members:
 
   - id: ingest
     name: "Ingest"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#F97316"
     temperament: "Schema-strict and quota-aware"
@@ -123,7 +123,7 @@ members:
 
   - id: ai
     name: "AI"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#10B981"
     temperament: "AI-consumer-aware and consistency-focused"
@@ -134,7 +134,7 @@ members:
 
   - id: devils-advocate
     name: "Devil's Advocate"
-    model: openrouter/anthropic/claude-opus-4.8
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#E11D48"
     temperament: "Constructive contrarian"
