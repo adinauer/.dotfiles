@@ -84,7 +84,7 @@ members:
 
   - id: backend
     name: "Backend"
-    model: openai-codex/gpt-5.5
+    model: openai-codex/gpt-5.6-sol
     thinking: medium
     color: "#3B82F6"
     temperament: "Systems-oriented and standards-minded"
@@ -95,7 +95,7 @@ members:
 
   - id: otel
     name: "OpenTelemetry"
-    model: openai-codex/gpt-5.5
+    model: openai-codex/gpt-5.6-terra
     thinking: medium
     color: "#3B82F6"
     temperament: "Systems-oriented and standards-minded"
