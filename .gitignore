@@ -1,6 +1,10 @@
 # OS
 .DS_Store
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Neovim plugins
 .config/nvim/pack/
 

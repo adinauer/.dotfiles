@@ -25,7 +25,7 @@ sys.path.insert(0, str(LIB_DIR))
 from tmux_session_state import ProfileError, load_session_profile  # noqa: E402
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SAVE_INTERVAL_SECONDS = 30
 RETENTION_COUNT = 20
 RESTORE_MARKER = "@tmux_session_state_restore_pid"
@@ -361,6 +361,23 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
             pane.pop("tty", None)
             pane.pop("panePid", None)
 
+    for session in sessions:
+        session["windows"] = [
+            {
+                "sourceId": window["sourceId"],
+                "index": ref["index"],
+                "name": window["name"],
+                "active": ref["active"],
+                "layout": window["layout"],
+                "visibleLayout": window["visibleLayout"],
+                "zoomed": window["zoomed"],
+                "activePaneId": window["activePaneId"],
+                "panes": window["panes"],
+            }
+            for ref in session["windows"]
+            for window in [windows_by_id[ref["windowId"]]]
+        ]
+
     preferred: dict[str, str] | None = None
     client_rows = tmux.lines(
         "list-clients",
@@ -381,7 +398,6 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
         },
         "preferredSelection": preferred,
         "sessions": sessions,
-        "windows": windows,
         "warnings": warnings,
     }
 
@@ -438,8 +454,8 @@ def save(tmux: Tmux, identity: ServerIdentity, *, quiet: bool = False) -> Path |
         raise StateError("tmux server generation changed during snapshot")
     path = atomic_write_snapshot(snapshot, identity.generation)
     if not quiet:
-        panes = sum(len(window["panes"]) for window in snapshot["windows"])
-        print(f"Saved {len(snapshot['sessions'])} sessions, {len(snapshot['windows'])} windows, {panes} panes to {path}")
+        sessions, windows, panes, _pi = snapshot_counts(snapshot)
+        print(f"Saved {sessions} sessions, {windows} windows, {panes} panes to {path}")
     return path
 
 
@@ -470,47 +486,13 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
         raise StateError(f"{label}: invalid save timestamp") from error
 
     sessions = require(snapshot.get("sessions"), list, "sessions")
-    windows = require(snapshot.get("windows"), list, "windows")
-    if not sessions or not windows:
+    if not sessions:
         raise StateError(f"{label}: snapshot topology is empty")
-    window_ids: set[str] = set()
-    pane_ids: set[str] = set()
-    for window in windows:
-        require(window, dict, "window")
-        window_id = require(window.get("sourceId"), str, "window ID")
-        if window_id in window_ids:
-            raise StateError(f"{label}: duplicate window ID {window_id}")
-        window_ids.add(window_id)
-        require(window.get("name"), str, "window name")
-        require(window.get("layout"), str, "window layout")
-        panes = require(window.get("panes"), list, "window panes")
-        if not panes:
-            raise StateError(f"{label}: window {window_id} has no panes")
-        local_indices: set[int] = set()
-        for pane in panes:
-            require(pane, dict, "pane")
-            pane_id = require(pane.get("sourceId"), str, "pane ID")
-            if pane_id in pane_ids:
-                raise StateError(f"{label}: duplicate pane ID {pane_id}")
-            pane_ids.add(pane_id)
-            index = require(pane.get("index"), int, "pane index")
-            if index in local_indices:
-                raise StateError(f"{label}: duplicate pane index {index}")
-            local_indices.add(index)
-            require(pane.get("cwd"), str, "pane cwd")
-            restore = require(pane.get("restore"), dict, "pane restore")
-            restore_type = restore.get("type")
-            if restore_type == "pi":
-                require(restore.get("sessionId"), str, "Pi session ID")
-                require(restore.get("sessionFile"), str, "Pi session file")
-            elif restore_type != "shell":
-                raise StateError(f"{label}: unsupported pane restore type")
-        if window.get("activePaneId") not in {pane["sourceId"] for pane in panes}:
-            raise StateError(f"{label}: invalid active pane for {window_id}")
 
     session_ids: set[str] = set()
     session_names: set[str] = set()
-    referenced_windows: set[str] = set()
+    pane_ids: set[str] = set()
+    window_definitions: dict[str, dict[str, Any]] = {}
     for session in sessions:
         require(session, dict, "session")
         session_id = require(session.get("sourceId"), str, "session ID")
@@ -519,22 +501,54 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
             raise StateError(f"{label}: duplicate or empty session identity")
         session_ids.add(session_id)
         session_names.add(name)
-        refs = require(session.get("windows"), list, "session windows")
-        if not refs:
+        windows = require(session.get("windows"), list, "session windows")
+        if not windows:
             raise StateError(f"{label}: session {name} has no windows")
-        indices: set[int] = set()
-        for ref in refs:
-            require(ref, dict, "window reference")
-            window_id = require(ref.get("windowId"), str, "referenced window ID")
-            if window_id not in window_ids:
-                raise StateError(f"{label}: unknown referenced window {window_id}")
-            index = require(ref.get("index"), int, "window index")
-            if index in indices:
+
+        window_indices: set[int] = set()
+        for window in windows:
+            require(window, dict, "window")
+            window_id = require(window.get("sourceId"), str, "window ID")
+            index = require(window.get("index"), int, "window index")
+            if index in window_indices:
                 raise StateError(f"{label}: duplicate window index {index} in {name}")
-            indices.add(index)
-            referenced_windows.add(window_id)
-    if referenced_windows != window_ids:
-        raise StateError(f"{label}: snapshot contains unreferenced windows")
+            window_indices.add(index)
+            require(window.get("active"), bool, "active window flag")
+            require(window.get("name"), str, "window name")
+            require(window.get("layout"), str, "window layout")
+            panes = require(window.get("panes"), list, "window panes")
+            if not panes:
+                raise StateError(f"{label}: window {window_id} has no panes")
+
+            definition = {key: value for key, value in window.items() if key not in ("index", "active")}
+            previous = window_definitions.get(window_id)
+            if previous is not None:
+                if definition != previous:
+                    raise StateError(f"{label}: linked window {window_id} has inconsistent definitions")
+                continue
+            window_definitions[window_id] = definition
+
+            pane_indices: set[int] = set()
+            for pane in panes:
+                require(pane, dict, "pane")
+                pane_id = require(pane.get("sourceId"), str, "pane ID")
+                if pane_id in pane_ids:
+                    raise StateError(f"{label}: duplicate pane ID {pane_id}")
+                pane_ids.add(pane_id)
+                pane_index = require(pane.get("index"), int, "pane index")
+                if pane_index in pane_indices:
+                    raise StateError(f"{label}: duplicate pane index {pane_index}")
+                pane_indices.add(pane_index)
+                require(pane.get("cwd"), str, "pane cwd")
+                restore = require(pane.get("restore"), dict, "pane restore")
+                restore_type = restore.get("type")
+                if restore_type == "pi":
+                    require(restore.get("sessionId"), str, "Pi session ID")
+                    require(restore.get("sessionFile"), str, "Pi session file")
+                elif restore_type != "shell":
+                    raise StateError(f"{label}: unsupported pane restore type")
+            if window.get("activePaneId") not in {pane["sourceId"] for pane in panes}:
+                raise StateError(f"{label}: invalid active pane for {window_id}")
 
     preferred = snapshot.get("preferredSelection")
     if preferred is not None:
@@ -543,14 +557,20 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
             (session for session in sessions if session["sourceId"] == preferred.get("sessionId")),
             None,
         )
-        preferred_window = next(
-            (window for window in windows if window["sourceId"] == preferred.get("windowId")),
-            None,
+        preferred_window = (
+            next(
+                (
+                    window
+                    for window in preferred_session["windows"]
+                    if window["sourceId"] == preferred.get("windowId")
+                ),
+                None,
+            )
+            if preferred_session is not None
+            else None
         )
         if (
-            preferred_session is None
-            or preferred_window is None
-            or preferred.get("windowId") not in {ref["windowId"] for ref in preferred_session["windows"]}
+            preferred_window is None
             or preferred.get("paneId") not in {pane["sourceId"] for pane in preferred_window["panes"]}
         ):
             raise StateError(f"{label}: preferred selection is invalid")
@@ -573,10 +593,31 @@ def available_snapshots(current_generation: str) -> tuple[list[tuple[Path, dict[
     return valid, errors
 
 
+def unique_windows(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    windows: dict[str, dict[str, Any]] = {}
+    for session in snapshot["sessions"]:
+        for window in session["windows"]:
+            windows.setdefault(window["sourceId"], window)
+    return list(windows.values())
+
+
+def coalesce_linked_windows(snapshot: dict[str, Any]) -> None:
+    windows: dict[str, dict[str, Any]] = {}
+    for session in snapshot["sessions"]:
+        for window in session["windows"]:
+            existing = windows.setdefault(window["sourceId"], window)
+            if existing is window:
+                continue
+            for key, value in existing.items():
+                if key not in ("index", "active"):
+                    window[key] = value
+
+
 def snapshot_counts(snapshot: dict[str, Any]) -> tuple[int, int, int, int]:
-    panes = [pane for window in snapshot["windows"] for pane in window["panes"]]
+    windows = unique_windows(snapshot)
+    panes = [pane for window in windows for pane in window["panes"]]
     pi_panes = sum(pane["restore"]["type"] == "pi" for pane in panes)
-    return len(snapshot["sessions"]), len(snapshot["windows"]), len(panes), pi_panes
+    return len(snapshot["sessions"]), len(windows), len(panes), pi_panes
 
 
 def format_saved_at(value: str) -> str:
@@ -627,8 +668,13 @@ def unique_name(base: str, used: set[str], suffix: str = "-restored") -> str:
     return candidate
 
 
-def prepare_restore(snapshot: dict[str, Any], tmux: Tmux, topology: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str], dict[str, str] | None, list[str]]:
+def prepare_restore(
+    snapshot: dict[str, Any],
+    tmux: Tmux,
+    topology: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, str], dict[str, str] | None, list[str]]:
     prepared = copy.deepcopy(snapshot)
+    coalesce_linked_windows(prepared)
     warnings: list[str] = []
     bootstrap = disposable_bootstrap(topology)
     used_names = {row[1] for row in topology["sessions"]}
@@ -641,7 +687,7 @@ def prepare_restore(snapshot: dict[str, Any], tmux: Tmux, topology: dict[str, An
     launcher = Path("~/.local/bin/pi-resume").expanduser().resolve()
     launcher_available = launcher.is_file() and os.access(launcher, os.X_OK)
     seen_session_files: set[Path] = set()
-    for window in prepared["windows"]:
+    for window in unique_windows(prepared):
         for pane in window["panes"]:
             cwd = Path(pane["cwd"])
             if not cwd.is_absolute() or not cwd.is_dir():
@@ -670,17 +716,15 @@ def prepare_restore(snapshot: dict[str, Any], tmux: Tmux, topology: dict[str, An
 
 
 def print_restore_tree(snapshot: dict[str, Any], final_names: dict[str, str], warnings: list[str]) -> None:
-    windows = {window["sourceId"]: window for window in snapshot["windows"]}
     for session_index, session in enumerate(snapshot["sessions"]):
         session_prefix = "└─" if session_index == len(snapshot["sessions"]) - 1 else "├─"
         final_name = final_names[session["sourceId"]]
         renamed = f" (as {final_name})" if final_name != session["name"] else ""
         print(f"{session_prefix} session {session['name']}{renamed}")
-        for ref_index, ref in enumerate(session["windows"]):
-            window = windows[ref["windowId"]]
+        for window_index, window in enumerate(session["windows"]):
             branch = "   " if session_index == len(snapshot["sessions"]) - 1 else "│  "
-            ref_prefix = "└─" if ref_index == len(session["windows"]) - 1 else "├─"
-            print(f"{branch}{ref_prefix} window {ref['index']}: {window['name']}")
+            window_prefix = "└─" if window_index == len(session["windows"]) - 1 else "├─"
+            print(f"{branch}{window_prefix} window {window['index']}: {window['name']}")
             for pane in window["panes"]:
                 kind = "Pi" if pane["restore"]["type"] == "pi" else "shell"
                 detail = pane["restore"].get("sessionId", "")[:8]
@@ -712,7 +756,6 @@ def stage_restore(
     final_names: dict[str, str],
     bootstrap: dict[str, str] | None,
 ) -> tuple[dict[str, str], list[str], str | None]:
-    windows = {window["sourceId"]: window for window in snapshot["windows"]}
     temp_session_ids: list[str] = []
     temp_names: dict[str, str] = {}
     new_window_ids: dict[str, str] = {}
@@ -745,7 +788,7 @@ def stage_restore(
             temp_session_id, placeholder_window_id = created
             temp_session_ids.append(temp_session_id)
             temp_names[session["sourceId"]] = temp_name
-            placeholder_index = max(ref["index"] for ref in session["windows"]) + 1000
+            placeholder_index = max(window["index"] for window in session["windows"]) + 1000
             tmux.command(
                 "move-window",
                 "-s",
@@ -754,16 +797,15 @@ def stage_restore(
                 tmux_target(temp_name, placeholder_index),
             )
 
-            for ref in sorted(session["windows"], key=lambda item: item["index"]):
-                source_window_id = ref["windowId"]
-                window = windows[source_window_id]
+            for window in sorted(session["windows"], key=lambda item: item["index"]):
+                source_window_id = window["sourceId"]
                 if source_window_id in new_window_ids:
                     tmux.command(
                         "link-window",
                         "-s",
                         new_window_ids[source_window_id],
                         "-t",
-                        tmux_target(temp_name, ref["index"]),
+                        tmux_target(temp_name, window["index"]),
                     )
                     continue
 
@@ -775,7 +817,7 @@ def stage_restore(
                     "-F",
                     f"#{{window_id}}{FIELD_SEPARATOR}#{{pane_id}}",
                     "-t",
-                    tmux_target(temp_name, ref["index"]),
+                    tmux_target(temp_name, window["index"]),
                     "-n",
                     window["name"],
                     "-c",
@@ -806,10 +848,13 @@ def stage_restore(
                 tmux.command("rename-window", "-t", new_window_id, window["name"])
 
             tmux.command("kill-window", "-t", placeholder_window_id)
-            active_ref = next((ref for ref in session["windows"] if ref.get("active")), session["windows"][0])
-            tmux.command("select-window", "-t", tmux_target(temp_name, active_ref["index"]))
+            active_window = next(
+                (window for window in session["windows"] if window.get("active")),
+                session["windows"][0],
+            )
+            tmux.command("select-window", "-t", tmux_target(temp_name, active_window["index"]))
 
-        for window in snapshot["windows"]:
+        for window in unique_windows(snapshot):
             if window.get("zoomed"):
                 tmux.command("resize-pane", "-Z", "-t", new_pane_ids[window["activePaneId"]])
 
@@ -835,7 +880,7 @@ def verify_staged(
         rows = tmux.lines("list-windows", "-t", f"={temp_names[session['sourceId']]}", fields=("window_id",))
         if len(rows) != len(session["windows"]):
             raise StateError(f"staged session {session['name']} has the wrong window count")
-    for window in snapshot["windows"]:
+    for window in unique_windows(snapshot):
         rows = tmux.lines("list-panes", "-t", new_window_ids[window["sourceId"]], fields=("pane_id",))
         if len(rows) != len(window["panes"]):
             raise StateError(f"staged window {window['name']} has the wrong pane count")
@@ -845,17 +890,17 @@ def preferred_new_target(snapshot: dict[str, Any], final_names: dict[str, str]) 
     preferred = snapshot.get("preferredSelection")
     if preferred:
         session = next(item for item in snapshot["sessions"] if item["sourceId"] == preferred["sessionId"])
-        ref = next(item for item in session["windows"] if item["windowId"] == preferred["windowId"])
+        window = next(item for item in session["windows"] if item["sourceId"] == preferred["windowId"])
     else:
         session = snapshot["sessions"][0]
-        ref = next((item for item in session["windows"] if item.get("active")), session["windows"][0])
-    return tmux_target(final_names[session["sourceId"]], ref["index"])
+        window = next((item for item in session["windows"] if item.get("active")), session["windows"][0])
+    return tmux_target(final_names[session["sourceId"]], window["index"])
 
 
 def launch_pi_panes(tmux: Tmux, snapshot: dict[str, Any], new_pane_ids: dict[str, str]) -> list[str]:
     warnings: list[str] = []
     launcher = str(Path("~/.local/bin/pi-resume").expanduser().resolve())
-    for window in snapshot["windows"]:
+    for window in unique_windows(snapshot):
         for pane in window["panes"]:
             restore = pane["restore"]
             if restore["type"] != "pi":
