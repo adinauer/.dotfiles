@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import copy
+import fcntl
+import hashlib
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+
+LIB_DIR = Path(__file__).resolve().parent.parent / "lib"
+sys.path.insert(0, str(LIB_DIR))
+
+from tmux_session_state import ProfileError, load_session_profile  # noqa: E402
+
+
+SCHEMA_VERSION = 1
+SAVE_INTERVAL_SECONDS = 30
+RETENTION_COUNT = 20
+RESTORE_MARKER = "@tmux_session_state_restore_pid"
+FIELD_SEPARATOR = "\x1f"
+METADATA_KEYS = (
+    "@ai_session_id",
+    "@ai_session_file",
+    "@ai_session_pid",
+    "@ai_session_process_started",
+)
+
+
+class StateError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class ServerIdentity:
+    socket_path: str
+    pid: int
+    process_started: str
+    generation: str
+
+
+class Tmux:
+    def __init__(self, socket_path: str):
+        self.socket_path = socket_path
+
+    @classmethod
+    def current(cls) -> "Tmux":
+        value = os.environ.get("TMUX")
+        if not value:
+            raise StateError("TMUX is not set; run this command inside the tmux server to manage")
+        socket_path = value.rsplit(",", 2)[0]
+        if not socket_path:
+            raise StateError("TMUX does not contain a socket path")
+        return cls(socket_path)
+
+    def command(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(
+            ["tmux", "-S", self.socket_path, *args],
+            text=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if check and result.returncode != 0:
+            detail = result.stderr.strip() or "tmux command failed"
+            raise StateError(f"tmux {' '.join(args[:2])}: {detail}")
+        return result
+
+    def lines(self, command: str, *args: str, fields: Iterable[str]) -> list[list[str]]:
+        template = FIELD_SEPARATOR.join(f"#{{{field}}}" for field in fields)
+        output = self.command(command, *args, "-F", template).stdout
+        if not output:
+            return []
+        rows = []
+        for line in output.splitlines():
+            values = line.split(FIELD_SEPARATOR)
+            if len(values) != template.count(FIELD_SEPARATOR) + 1:
+                raise StateError(f"tmux returned malformed {command} output")
+            rows.append(values)
+        return rows
+
+    def value(self, template: str) -> str:
+        return self.command("display-message", "-p", template).stdout.strip()
+
+    def identity(self) -> ServerIdentity:
+        raw_pid = self.value("#{pid}")
+        try:
+            pid = int(raw_pid)
+        except ValueError as error:
+            raise StateError(f"tmux returned invalid server PID: {raw_pid}") from error
+        started = process_started(pid)
+        if not started:
+            raise StateError(f"cannot determine start time for tmux server PID {pid}")
+        digest = hashlib.sha256(f"{self.socket_path}\0{pid}\0{started}".encode()).hexdigest()[:12]
+        try:
+            local_time = datetime.strptime(started, "%a %b %d %H:%M:%S %Y").astimezone()
+            stamp = local_time.astimezone(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
+        except ValueError:
+            stamp = f"pid-{pid}"
+        return ServerIdentity(self.socket_path, pid, started, f"{stamp}-{digest}")
+
+    def still_is(self, identity: ServerIdentity) -> bool:
+        try:
+            return self.identity() == identity
+        except StateError:
+            return False
+
+    def pane_option(self, pane_id: str, key: str) -> str | None:
+        result = self.command("show-options", "-pqv", "-t", pane_id, key, check=False)
+        if result.returncode != 0:
+            return None
+        return result.stdout.rstrip("\n")
+
+    def global_option(self, key: str) -> str | None:
+        result = self.command("show-options", "-gqv", key, check=False)
+        if result.returncode != 0:
+            return None
+        value = result.stdout.strip()
+        return value or None
+
+
+def process_started(pid: int) -> str | None:
+    result = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "lstart="],
+        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        return None
+    return " ".join(result.stdout.split()) or None
+
+
+def process_info(pid: int) -> tuple[int, str, str] | None:
+    result = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "ppid=", "-o", "tty=", "-o", "lstart="],
+        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        return None
+    parts = result.stdout.strip().split(None, 2)
+    if len(parts) != 3:
+        return None
+    try:
+        ppid = int(parts[0])
+    except ValueError:
+        return None
+    return ppid, parts[1], " ".join(parts[2].split())
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def state_root() -> Path:
+    base = Path(os.environ.get("XDG_STATE_HOME", "~/.local/state")).expanduser()
+    return base / "tmux-session-state"
+
+
+def snapshots_dir() -> Path:
+    return state_root() / "snapshots"
+
+
+def ensure_state_dirs() -> None:
+    root = state_root()
+    snapshots = snapshots_dir()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    snapshots.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    os.chmod(snapshots, 0o700)
+
+
+def parse_int(value: str, label: str) -> int:
+    try:
+        return int(value)
+    except ValueError as error:
+        raise StateError(f"tmux returned invalid {label}: {value}") from error
+
+
+def validate_pi_pane(tmux: Tmux, pane: dict[str, Any]) -> tuple[dict[str, str] | None, str | None]:
+    values = {key: tmux.pane_option(pane["sourceId"], key) for key in METADATA_KEYS}
+    if not any(values.values()):
+        return None, None
+    if not all(values.values()):
+        return None, "incomplete Pi metadata"
+
+    session_id = values["@ai_session_id"]
+    session_file = values["@ai_session_file"]
+    raw_pid = values["@ai_session_pid"]
+    recorded_started = values["@ai_session_process_started"]
+    assert session_id is not None and session_file is not None and raw_pid is not None and recorded_started is not None
+    if not Path(session_file).is_absolute():
+        return None, "Pi session file is not absolute"
+    try:
+        pid = int(raw_pid)
+    except ValueError:
+        return None, "Pi PID is invalid"
+    info = process_info(pid)
+    if info is None:
+        return None, "Pi PID is not alive"
+    ppid, tty, actual_started = info
+    if actual_started != recorded_started:
+        return None, "Pi PID start time does not match"
+    if Path(pane["tty"]).name != Path(tty).name:
+        return None, "Pi PID does not own the pane TTY"
+
+    pane_pid = pane["panePid"]
+    ancestor = pid
+    seen: set[int] = set()
+    while ancestor > 1 and ancestor not in seen and ancestor != pane_pid:
+        seen.add(ancestor)
+        ancestor_info = process_info(ancestor)
+        if ancestor_info is None:
+            break
+        ancestor = ancestor_info[0]
+    if ancestor != pane_pid:
+        return None, "Pi PID is not in the pane process tree"
+
+    try:
+        profile = load_session_profile(session_file, expected_session_id=session_id)
+    except (OSError, ProfileError) as error:
+        return None, str(error)
+    return {
+        "type": "pi",
+        "sessionId": profile.session_id,
+        "sessionFile": str(profile.session_file),
+    }, None
+
+
+def marker_is_live(tmux: Tmux) -> bool:
+    value = tmux.global_option(RESTORE_MARKER)
+    if not value:
+        return False
+    try:
+        return pid_alive(int(value))
+    except ValueError:
+        return False
+
+
+def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
+    sessions_rows = tmux.lines(
+        "list-sessions",
+        fields=("session_id", "session_name", "session_created", "session_activity", "session_attached"),
+    )
+    window_rows = tmux.lines(
+        "list-windows",
+        "-a",
+        fields=(
+            "session_id",
+            "window_id",
+            "window_index",
+            "window_name",
+            "window_layout",
+            "window_visible_layout",
+            "window_zoomed_flag",
+            "window_active",
+        ),
+    )
+    pane_rows = tmux.lines(
+        "list-panes",
+        "-a",
+        fields=(
+            "session_id",
+            "window_id",
+            "pane_id",
+            "pane_index",
+            "pane_current_path",
+            "pane_active",
+            "pane_tty",
+            "pane_pid",
+        ),
+    )
+
+    sessions: list[dict[str, Any]] = []
+    sessions_by_id: dict[str, dict[str, Any]] = {}
+    for source_id, name, created, activity, attached in sessions_rows:
+        session = {
+            "sourceId": source_id,
+            "name": name,
+            "created": parse_int(created, "session creation time"),
+            "activity": parse_int(activity, "session activity"),
+            "attached": parse_int(attached, "session attached count"),
+            "windows": [],
+        }
+        sessions.append(session)
+        sessions_by_id[source_id] = session
+
+    windows: list[dict[str, Any]] = []
+    windows_by_id: dict[str, dict[str, Any]] = {}
+    for session_id, window_id, index, name, layout, visible_layout, zoomed, active in window_rows:
+        if session_id not in sessions_by_id:
+            raise StateError(f"window references unknown session {session_id}")
+        sessions_by_id[session_id]["windows"].append(
+            {"windowId": window_id, "index": parse_int(index, "window index"), "active": active == "1"}
+        )
+        if window_id not in windows_by_id:
+            window = {
+                "sourceId": window_id,
+                "name": name,
+                "layout": layout,
+                "visibleLayout": visible_layout,
+                "zoomed": zoomed == "1",
+                "activePaneId": None,
+                "panes": [],
+            }
+            windows_by_id[window_id] = window
+            windows.append(window)
+
+    warnings: list[str] = []
+    seen_panes: set[str] = set()
+    for session_id, window_id, pane_id, index, cwd, active, tty, pane_pid in pane_rows:
+        if pane_id in seen_panes:
+            continue
+        seen_panes.add(pane_id)
+        window = windows_by_id.get(window_id)
+        if window is None:
+            raise StateError(f"pane references unknown window {window_id}")
+        pane = {
+            "sourceId": pane_id,
+            "index": parse_int(index, "pane index"),
+            "cwd": cwd,
+            "tty": tty,
+            "panePid": parse_int(pane_pid, "pane PID"),
+            "restore": {"type": "shell"},
+        }
+        restore, warning = validate_pi_pane(tmux, pane)
+        if restore is not None:
+            pane["restore"] = restore
+        elif warning:
+            warnings.append(f"{pane_id}: restored as shell: {warning}")
+        window["panes"].append(pane)
+        if active == "1":
+            window["activePaneId"] = pane_id
+
+    for window in windows:
+        window["panes"].sort(key=lambda pane: pane["index"])
+        if window["activePaneId"] is None and window["panes"]:
+            window["activePaneId"] = window["panes"][0]["sourceId"]
+        for pane in window["panes"]:
+            pane.pop("tty", None)
+            pane.pop("panePid", None)
+
+    preferred: dict[str, str] | None = None
+    client_rows = tmux.lines(
+        "list-clients",
+        fields=("client_activity", "session_id", "window_id", "pane_id"),
+    )
+    if client_rows:
+        latest = max(client_rows, key=lambda row: parse_int(row[0], "client activity"))
+        preferred = {"sessionId": latest[1], "windowId": latest[2], "paneId": latest[3]}
+
+    return {
+        "version": SCHEMA_VERSION,
+        "serverGeneration": identity.generation,
+        "savedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "server": {
+            "socketPath": identity.socket_path,
+            "pid": identity.pid,
+            "processStarted": identity.process_started,
+        },
+        "preferredSelection": preferred,
+        "sessions": sessions,
+        "windows": windows,
+        "warnings": warnings,
+    }
+
+
+def atomic_write_snapshot(snapshot: dict[str, Any], generation: str) -> Path:
+    ensure_state_dirs()
+    destination = snapshots_dir() / f"{generation}.json"
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{generation}.", suffix=".tmp", dir=snapshots_dir())
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(snapshot, output, indent=2, sort_keys=False)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, destination)
+        os.chmod(destination, 0o600)
+        directory_fd = os.open(snapshots_dir(), os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    prune_snapshots(generation)
+    return destination
+
+
+def prune_snapshots(current_generation: str) -> None:
+    files = sorted(snapshots_dir().glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    protected = snapshots_dir() / f"{current_generation}.json"
+    keep = set(files[:RETENTION_COUNT])
+    keep.add(protected)
+    for path in files:
+        if path not in keep:
+            path.unlink(missing_ok=True)
+
+
+def save(tmux: Tmux, identity: ServerIdentity, *, quiet: bool = False) -> Path | None:
+    if marker_is_live(tmux):
+        if not quiet:
+            print("Restore is in progress; snapshot skipped.")
+        return None
+    if not tmux.still_is(identity):
+        raise StateError("tmux server generation changed before snapshot")
+    snapshot = capture_snapshot(tmux, identity)
+    if marker_is_live(tmux):
+        if not quiet:
+            print("Restore started during capture; snapshot skipped.")
+        return None
+    if not tmux.still_is(identity):
+        raise StateError("tmux server generation changed during snapshot")
+    path = atomic_write_snapshot(snapshot, identity.generation)
+    if not quiet:
+        panes = sum(len(window["panes"]) for window in snapshot["windows"])
+        print(f"Saved {len(snapshot['sessions'])} sessions, {len(snapshot['windows'])} windows, {panes} panes to {path}")
+    return path
+
+
+def read_snapshot(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise StateError(f"{path.name}: {error}") from error
+    validate_snapshot(data, path.name)
+    return data
+
+
+def require(value: Any, expected: type, label: str) -> Any:
+    if not isinstance(value, expected):
+        raise StateError(f"invalid snapshot {label}")
+    return value
+
+
+def validate_snapshot(snapshot: Any, label: str = "data") -> None:
+    require(snapshot, dict, label)
+    if snapshot.get("version") != SCHEMA_VERSION:
+        raise StateError(f"{label}: unsupported snapshot version")
+    require(snapshot.get("serverGeneration"), str, "server generation")
+    saved_at = require(snapshot.get("savedAt"), str, "save timestamp")
+    try:
+        datetime.fromisoformat(saved_at.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise StateError(f"{label}: invalid save timestamp") from error
+
+    sessions = require(snapshot.get("sessions"), list, "sessions")
+    windows = require(snapshot.get("windows"), list, "windows")
+    if not sessions or not windows:
+        raise StateError(f"{label}: snapshot topology is empty")
+    window_ids: set[str] = set()
+    pane_ids: set[str] = set()
+    for window in windows:
+        require(window, dict, "window")
+        window_id = require(window.get("sourceId"), str, "window ID")
+        if window_id in window_ids:
+            raise StateError(f"{label}: duplicate window ID {window_id}")
+        window_ids.add(window_id)
+        require(window.get("name"), str, "window name")
+        require(window.get("layout"), str, "window layout")
+        panes = require(window.get("panes"), list, "window panes")
+        if not panes:
+            raise StateError(f"{label}: window {window_id} has no panes")
+        local_indices: set[int] = set()
+        for pane in panes:
+            require(pane, dict, "pane")
+            pane_id = require(pane.get("sourceId"), str, "pane ID")
+            if pane_id in pane_ids:
+                raise StateError(f"{label}: duplicate pane ID {pane_id}")
+            pane_ids.add(pane_id)
+            index = require(pane.get("index"), int, "pane index")
+            if index in local_indices:
+                raise StateError(f"{label}: duplicate pane index {index}")
+            local_indices.add(index)
+            require(pane.get("cwd"), str, "pane cwd")
+            restore = require(pane.get("restore"), dict, "pane restore")
+            restore_type = restore.get("type")
+            if restore_type == "pi":
+                require(restore.get("sessionId"), str, "Pi session ID")
+                require(restore.get("sessionFile"), str, "Pi session file")
+            elif restore_type != "shell":
+                raise StateError(f"{label}: unsupported pane restore type")
+        if window.get("activePaneId") not in {pane["sourceId"] for pane in panes}:
+            raise StateError(f"{label}: invalid active pane for {window_id}")
+
+    session_ids: set[str] = set()
+    session_names: set[str] = set()
+    referenced_windows: set[str] = set()
+    for session in sessions:
+        require(session, dict, "session")
+        session_id = require(session.get("sourceId"), str, "session ID")
+        name = require(session.get("name"), str, "session name")
+        if not name or session_id in session_ids or name in session_names:
+            raise StateError(f"{label}: duplicate or empty session identity")
+        session_ids.add(session_id)
+        session_names.add(name)
+        refs = require(session.get("windows"), list, "session windows")
+        if not refs:
+            raise StateError(f"{label}: session {name} has no windows")
+        indices: set[int] = set()
+        for ref in refs:
+            require(ref, dict, "window reference")
+            window_id = require(ref.get("windowId"), str, "referenced window ID")
+            if window_id not in window_ids:
+                raise StateError(f"{label}: unknown referenced window {window_id}")
+            index = require(ref.get("index"), int, "window index")
+            if index in indices:
+                raise StateError(f"{label}: duplicate window index {index} in {name}")
+            indices.add(index)
+            referenced_windows.add(window_id)
+    if referenced_windows != window_ids:
+        raise StateError(f"{label}: snapshot contains unreferenced windows")
+
+    preferred = snapshot.get("preferredSelection")
+    if preferred is not None:
+        require(preferred, dict, "preferred selection")
+        preferred_session = next(
+            (session for session in sessions if session["sourceId"] == preferred.get("sessionId")),
+            None,
+        )
+        preferred_window = next(
+            (window for window in windows if window["sourceId"] == preferred.get("windowId")),
+            None,
+        )
+        if (
+            preferred_session is None
+            or preferred_window is None
+            or preferred.get("windowId") not in {ref["windowId"] for ref in preferred_session["windows"]}
+            or preferred.get("paneId") not in {pane["sourceId"] for pane in preferred_window["panes"]}
+        ):
+            raise StateError(f"{label}: preferred selection is invalid")
+
+
+def available_snapshots(current_generation: str) -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
+    ensure_state_dirs()
+    valid: list[tuple[Path, dict[str, Any]]] = []
+    errors: list[str] = []
+    for path in snapshots_dir().glob("*.json"):
+        try:
+            snapshot = read_snapshot(path)
+        except StateError as error:
+            errors.append(str(error))
+            continue
+        if snapshot["serverGeneration"] == current_generation:
+            continue
+        valid.append((path, snapshot))
+    valid.sort(key=lambda item: item[1]["savedAt"], reverse=True)
+    return valid, errors
+
+
+def snapshot_counts(snapshot: dict[str, Any]) -> tuple[int, int, int, int]:
+    panes = [pane for window in snapshot["windows"] for pane in window["panes"]]
+    pi_panes = sum(pane["restore"]["type"] == "pi" for pane in panes)
+    return len(snapshot["sessions"]), len(snapshot["windows"]), len(panes), pi_panes
+
+
+def format_saved_at(value: str) -> str:
+    timestamp = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone()
+    return timestamp.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def age(value: str) -> str:
+    timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    seconds = max(0, int((datetime.now(timezone.utc) - timestamp).total_seconds()))
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60} minutes ago"
+    if seconds < 86400:
+        return f"{seconds // 3600} hours ago"
+    return f"{seconds // 86400} days ago"
+
+
+def current_topology(tmux: Tmux) -> dict[str, Any]:
+    sessions = tmux.lines("list-sessions", fields=("session_id", "session_name"))
+    windows = tmux.lines("list-windows", "-a", fields=("session_id", "window_id"))
+    panes = tmux.lines("list-panes", "-a", fields=("session_id", "window_id", "pane_id"))
+    return {"sessions": sessions, "windows": windows, "panes": panes}
+
+
+def disposable_bootstrap(topology: dict[str, Any]) -> dict[str, str] | None:
+    current_pane = os.environ.get("TMUX_PANE")
+    if len(topology["sessions"]) != 1 or len(topology["windows"]) != 1 or len(topology["panes"]) != 1:
+        return None
+    session_id, name = topology["sessions"][0]
+    pane_session, _window_id, pane_id = topology["panes"][0]
+    if current_pane != pane_id or pane_session != session_id:
+        return None
+    return {"sessionId": session_id, "name": name, "paneId": pane_id}
+
+
+def unique_name(base: str, used: set[str], suffix: str = "-restored") -> str:
+    if base not in used:
+        used.add(base)
+        return base
+    candidate = f"{base}{suffix}"
+    number = 2
+    while candidate in used:
+        candidate = f"{base}{suffix}-{number}"
+        number += 1
+    used.add(candidate)
+    return candidate
+
+
+def prepare_restore(snapshot: dict[str, Any], tmux: Tmux, topology: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str], dict[str, str] | None, list[str]]:
+    prepared = copy.deepcopy(snapshot)
+    warnings: list[str] = []
+    bootstrap = disposable_bootstrap(topology)
+    used_names = {row[1] for row in topology["sessions"]}
+    if bootstrap:
+        used_names.discard(bootstrap["name"])
+    final_names: dict[str, str] = {}
+    for session in prepared["sessions"]:
+        final_names[session["sourceId"]] = unique_name(session["name"], used_names)
+
+    launcher = Path("~/.local/bin/pi-resume").expanduser().resolve()
+    launcher_available = launcher.is_file() and os.access(launcher, os.X_OK)
+    seen_session_files: set[Path] = set()
+    for window in prepared["windows"]:
+        for pane in window["panes"]:
+            cwd = Path(pane["cwd"])
+            if not cwd.is_absolute() or not cwd.is_dir():
+                warnings.append(f"{pane['sourceId']}: cwd {pane['cwd']!r} is unavailable; using {Path.home()}")
+                pane["cwd"] = str(Path.home())
+            restore = pane["restore"]
+            if restore["type"] != "pi":
+                continue
+            if not launcher_available:
+                warnings.append(f"{pane['sourceId']}: pi-resume is unavailable; restored as shell")
+                pane["restore"] = {"type": "shell"}
+                continue
+            try:
+                profile = load_session_profile(restore["sessionFile"], expected_session_id=restore["sessionId"])
+            except (OSError, ProfileError) as error:
+                warnings.append(f"{pane['sourceId']}: {error}; restored as shell")
+                pane["restore"] = {"type": "shell"}
+                continue
+            if profile.session_file in seen_session_files:
+                warnings.append(f"{pane['sourceId']}: duplicate Pi session file; restored as shell")
+                pane["restore"] = {"type": "shell"}
+                continue
+            seen_session_files.add(profile.session_file)
+            restore["sessionFile"] = str(profile.session_file)
+    return prepared, final_names, bootstrap, warnings
+
+
+def print_restore_tree(snapshot: dict[str, Any], final_names: dict[str, str], warnings: list[str]) -> None:
+    windows = {window["sourceId"]: window for window in snapshot["windows"]}
+    for session_index, session in enumerate(snapshot["sessions"]):
+        session_prefix = "└─" if session_index == len(snapshot["sessions"]) - 1 else "├─"
+        final_name = final_names[session["sourceId"]]
+        renamed = f" (as {final_name})" if final_name != session["name"] else ""
+        print(f"{session_prefix} session {session['name']}{renamed}")
+        for ref_index, ref in enumerate(session["windows"]):
+            window = windows[ref["windowId"]]
+            branch = "   " if session_index == len(snapshot["sessions"]) - 1 else "│  "
+            ref_prefix = "└─" if ref_index == len(session["windows"]) - 1 else "├─"
+            print(f"{branch}{ref_prefix} window {ref['index']}: {window['name']}")
+            for pane in window["panes"]:
+                kind = "Pi" if pane["restore"]["type"] == "pi" else "shell"
+                detail = pane["restore"].get("sessionId", "")[:8]
+                if detail:
+                    detail = f" {detail}…"
+                print(f"{branch}   └─ pane {pane['index']} [{kind}]{detail} {pane['cwd']}")
+    if warnings:
+        print("\nWarnings:")
+        for warning in warnings:
+            print(f"  - {warning}")
+
+
+def set_restore_marker(tmux: Tmux) -> None:
+    tmux.command("set-option", "-g", RESTORE_MARKER, str(os.getpid()))
+
+
+def clear_restore_marker(tmux: Tmux) -> None:
+    if tmux.global_option(RESTORE_MARKER) == str(os.getpid()):
+        tmux.command("set-option", "-gu", RESTORE_MARKER, check=False)
+
+
+def tmux_target(session_name: str, index: int) -> str:
+    return f"={session_name}:{index}"
+
+
+def stage_restore(
+    tmux: Tmux,
+    snapshot: dict[str, Any],
+    final_names: dict[str, str],
+    bootstrap: dict[str, str] | None,
+) -> tuple[dict[str, str], list[str], str | None]:
+    windows = {window["sourceId"]: window for window in snapshot["windows"]}
+    temp_session_ids: list[str] = []
+    temp_names: dict[str, str] = {}
+    new_window_ids: dict[str, str] = {}
+    new_pane_ids: dict[str, str] = {}
+    bootstrap_reserved_name: str | None = None
+
+    live_names = {row[1] for row in current_topology(tmux)["sessions"]}
+    if bootstrap:
+        bootstrap_reserved_name = unique_name(f"__tss_bootstrap_{os.getpid()}", live_names, suffix="_")
+        tmux.command("rename-session", "-t", bootstrap["sessionId"], bootstrap_reserved_name)
+
+    try:
+        for number, session in enumerate(snapshot["sessions"], 1):
+            temp_name = unique_name(f"__tss_restore_{os.getpid()}_{number}", live_names, suffix="_")
+            created = tmux.command(
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                f"#{{session_id}}{FIELD_SEPARATOR}#{{window_id}}",
+                "-s",
+                temp_name,
+                "-n",
+                "__tss_placeholder",
+                "-c",
+                str(Path.home()),
+            ).stdout.strip().split(FIELD_SEPARATOR)
+            if len(created) != 2:
+                raise StateError("tmux did not return staged session IDs")
+            temp_session_id, placeholder_window_id = created
+            temp_session_ids.append(temp_session_id)
+            temp_names[session["sourceId"]] = temp_name
+            placeholder_index = max(ref["index"] for ref in session["windows"]) + 1000
+            tmux.command(
+                "move-window",
+                "-s",
+                placeholder_window_id,
+                "-t",
+                tmux_target(temp_name, placeholder_index),
+            )
+
+            for ref in sorted(session["windows"], key=lambda item: item["index"]):
+                source_window_id = ref["windowId"]
+                window = windows[source_window_id]
+                if source_window_id in new_window_ids:
+                    tmux.command(
+                        "link-window",
+                        "-s",
+                        new_window_ids[source_window_id],
+                        "-t",
+                        tmux_target(temp_name, ref["index"]),
+                    )
+                    continue
+
+                panes = sorted(window["panes"], key=lambda item: item["index"])
+                created_window = tmux.command(
+                    "new-window",
+                    "-d",
+                    "-P",
+                    "-F",
+                    f"#{{window_id}}{FIELD_SEPARATOR}#{{pane_id}}",
+                    "-t",
+                    tmux_target(temp_name, ref["index"]),
+                    "-n",
+                    window["name"],
+                    "-c",
+                    panes[0]["cwd"],
+                ).stdout.strip().split(FIELD_SEPARATOR)
+                if len(created_window) != 2:
+                    raise StateError("tmux did not return staged window IDs")
+                new_window_id, first_pane_id = created_window
+                new_window_ids[source_window_id] = new_window_id
+                new_pane_ids[panes[0]["sourceId"]] = first_pane_id
+                for pane in panes[1:]:
+                    pane_id = tmux.command(
+                        "split-window",
+                        "-d",
+                        "-P",
+                        "-F",
+                        "#{pane_id}",
+                        "-t",
+                        first_pane_id,
+                        "-c",
+                        pane["cwd"],
+                    ).stdout.strip()
+                    if not pane_id:
+                        raise StateError("tmux did not return staged pane ID")
+                    new_pane_ids[pane["sourceId"]] = pane_id
+                tmux.command("select-layout", "-t", new_window_id, window["layout"])
+                tmux.command("select-pane", "-t", new_pane_ids[window["activePaneId"]])
+                tmux.command("rename-window", "-t", new_window_id, window["name"])
+
+            tmux.command("kill-window", "-t", placeholder_window_id)
+            active_ref = next((ref for ref in session["windows"] if ref.get("active")), session["windows"][0])
+            tmux.command("select-window", "-t", tmux_target(temp_name, active_ref["index"]))
+
+        for window in snapshot["windows"]:
+            if window.get("zoomed"):
+                tmux.command("resize-pane", "-Z", "-t", new_pane_ids[window["activePaneId"]])
+
+        verify_staged(tmux, snapshot, temp_names, new_window_ids)
+        for session in snapshot["sessions"]:
+            tmux.command("rename-session", "-t", temp_names[session["sourceId"]], final_names[session["sourceId"]])
+        return new_pane_ids, temp_session_ids, bootstrap_reserved_name
+    except Exception:
+        for session_id in reversed(temp_session_ids):
+            tmux.command("kill-session", "-t", session_id, check=False)
+        if bootstrap and bootstrap_reserved_name:
+            tmux.command("rename-session", "-t", bootstrap["sessionId"], bootstrap["name"], check=False)
+        raise
+
+
+def verify_staged(
+    tmux: Tmux,
+    snapshot: dict[str, Any],
+    temp_names: dict[str, str],
+    new_window_ids: dict[str, str],
+) -> None:
+    for session in snapshot["sessions"]:
+        rows = tmux.lines("list-windows", "-t", f"={temp_names[session['sourceId']]}", fields=("window_id",))
+        if len(rows) != len(session["windows"]):
+            raise StateError(f"staged session {session['name']} has the wrong window count")
+    for window in snapshot["windows"]:
+        rows = tmux.lines("list-panes", "-t", new_window_ids[window["sourceId"]], fields=("pane_id",))
+        if len(rows) != len(window["panes"]):
+            raise StateError(f"staged window {window['name']} has the wrong pane count")
+
+
+def preferred_new_target(snapshot: dict[str, Any], final_names: dict[str, str]) -> str:
+    preferred = snapshot.get("preferredSelection")
+    if preferred:
+        session = next(item for item in snapshot["sessions"] if item["sourceId"] == preferred["sessionId"])
+        ref = next(item for item in session["windows"] if item["windowId"] == preferred["windowId"])
+    else:
+        session = snapshot["sessions"][0]
+        ref = next((item for item in session["windows"] if item.get("active")), session["windows"][0])
+    return tmux_target(final_names[session["sourceId"]], ref["index"])
+
+
+def launch_pi_panes(tmux: Tmux, snapshot: dict[str, Any], new_pane_ids: dict[str, str]) -> list[str]:
+    warnings: list[str] = []
+    launcher = str(Path("~/.local/bin/pi-resume").expanduser().resolve())
+    for window in snapshot["windows"]:
+        for pane in window["panes"]:
+            restore = pane["restore"]
+            if restore["type"] != "pi":
+                continue
+            command = shlex.join(["exec", launcher, restore["sessionFile"]])
+            result = tmux.command(
+                "respawn-pane",
+                "-k",
+                "-c",
+                pane["cwd"],
+                "-t",
+                new_pane_ids[pane["sourceId"]],
+                command,
+                check=False,
+            )
+            if result.returncode != 0:
+                warnings.append(f"{pane['sourceId']}: failed to launch Pi: {result.stderr.strip()}")
+    return warnings
+
+
+def finish_restore(
+    tmux: Tmux,
+    snapshot: dict[str, Any],
+    final_names: dict[str, str],
+    bootstrap: dict[str, str] | None,
+) -> None:
+    tmux.command("switch-client", "-t", preferred_new_target(snapshot, final_names))
+    if bootstrap:
+        cleanup = shlex.join(
+            ["tmux", "-S", tmux.socket_path, "kill-session", "-t", bootstrap["sessionId"]]
+        )
+        clear = shlex.join(["tmux", "-S", tmux.socket_path, "set-option", "-gu", RESTORE_MARKER])
+        tmux.command("run-shell", "-b", f"{cleanup}; {clear}")
+    else:
+        clear_restore_marker(tmux)
+
+
+def restore(tmux: Tmux, identity: ServerIdentity) -> int:
+    candidates, errors = available_snapshots(identity.generation)
+    for error in errors:
+        print(f"Ignoring invalid snapshot: {error}", file=sys.stderr)
+    if not candidates:
+        print("No previous tmux server snapshots are available.")
+        return 1
+
+    print("Select a snapshot to restore:\n")
+    for number, (_path, snapshot) in enumerate(candidates, 1):
+        sessions, windows, panes, _pi = snapshot_counts(snapshot)
+        print(
+            f"  {number}. {format_saved_at(snapshot['savedAt'])} — {age(snapshot['savedAt'])} — "
+            f"{sessions} sessions, {windows} windows, {panes} panes"
+        )
+    try:
+        raw_selection = input("\nSelection [1]: ").strip()
+    except EOFError:
+        print("Restore cancelled.")
+        return 1
+    try:
+        selection = int(raw_selection or "1")
+        path, selected = candidates[selection - 1]
+    except (ValueError, IndexError):
+        print("Invalid snapshot selection.", file=sys.stderr)
+        return 2
+
+    if not tmux.still_is(identity):
+        raise StateError("tmux server generation changed before restore preview")
+    topology = current_topology(tmux)
+    prepared, final_names, bootstrap, warnings = prepare_restore(selected, tmux, topology)
+    sessions, windows, panes, pi_panes = snapshot_counts(prepared)
+    print(f"\nSnapshot: {format_saved_at(prepared['savedAt'])} ({age(prepared['savedAt'])})")
+    print("\nRestore plan")
+    print_restore_tree(prepared, final_names, warnings)
+    print("\nCurrent tmux state")
+    print(f"  {len(topology['sessions'])} sessions, {len(topology['windows'])} window links, {len(topology['panes'])} panes")
+    if bootstrap:
+        print(f"  session {bootstrap['name']} is a disposable bootstrap and will be removed after restore")
+    else:
+        print("  existing state is meaningful and will be preserved")
+    print(f"\nSummary: {sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi sessions")
+    try:
+        confirmed = input("Restore? [y/N] ").strip().lower() == "y"
+    except EOFError:
+        confirmed = False
+    if not confirmed:
+        print("Restore cancelled; tmux was not changed.")
+        return 0
+
+    if not tmux.still_is(identity):
+        raise StateError("tmux server generation changed before restore")
+    set_restore_marker(tmux)
+    committed = False
+    try:
+        new_pane_ids, _temp_session_ids, _bootstrap_name = stage_restore(
+            tmux, prepared, final_names, bootstrap
+        )
+        committed = True
+        launch_warnings = launch_pi_panes(tmux, prepared, new_pane_ids)
+        finish_restore(tmux, prepared, final_names, bootstrap)
+        print(f"Restored snapshot {path.name}.")
+        for warning in launch_warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+        return 0
+    finally:
+        if not committed or not bootstrap:
+            clear_restore_marker(tmux)
+
+
+def status(tmux: Tmux, identity: ServerIdentity) -> int:
+    candidates, errors = available_snapshots(identity.generation)
+    current_path = snapshots_dir() / f"{identity.generation}.json"
+    print(f"Current generation: {identity.generation}")
+    print(f"Socket: {identity.socket_path}")
+    if current_path.exists():
+        try:
+            current = read_snapshot(current_path)
+            sessions, windows, panes, pi_panes = snapshot_counts(current)
+            print(
+                f"Current snapshot: {format_saved_at(current['savedAt'])} ({age(current['savedAt'])}), "
+                f"{sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi"
+            )
+            for warning in current.get("warnings", []):
+                print(f"  warning: {warning}")
+        except StateError as error:
+            print(f"Current snapshot: invalid: {error}")
+    else:
+        print("Current snapshot: not saved yet")
+    print(f"Previous generations: {len(candidates)}")
+    for path, snapshot in candidates:
+        sessions, windows, panes, pi_panes = snapshot_counts(snapshot)
+        print(
+            f"  {path.name}: {format_saved_at(snapshot['savedAt'])} ({age(snapshot['savedAt'])}), "
+            f"{sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi"
+        )
+        for warning in snapshot.get("warnings", []):
+            print(f"    warning: {warning}")
+    for error in errors:
+        print(f"  invalid: {error}")
+    return 0
+
+
+def daemon(tmux: Tmux, identity: ServerIdentity) -> int:
+    ensure_state_dirs()
+    lock_path = state_root() / f"daemon-{identity.generation}.lock"
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    os.fchmod(lock_fd, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+
+        stopping = False
+
+        def stop(_signum: int, _frame: Any) -> None:
+            nonlocal stopping
+            stopping = True
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        deadline = time.monotonic() + SAVE_INTERVAL_SECONDS
+        while not stopping:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(remaining, 1.0))
+                continue
+            if not tmux.still_is(identity):
+                return 0
+            try:
+                save(tmux, identity, quiet=True)
+            except StateError as error:
+                print(f"tmux-session-state daemon: {error}", file=sys.stderr)
+                if not tmux.still_is(identity):
+                    return 0
+            deadline = time.monotonic() + SAVE_INTERVAL_SECONDS
+        return 0
+    finally:
+        os.close(lock_fd)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tmux-session-state")
+    parser.add_argument("command", choices=("save", "status", "daemon", "restore"))
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        tmux = Tmux.current()
+        identity = tmux.identity()
+        if args.command == "save":
+            save(tmux, identity)
+            return 0
+        if args.command == "status":
+            return status(tmux, identity)
+        if args.command == "daemon":
+            return daemon(tmux, identity)
+        return restore(tmux, identity)
+    except (OSError, StateError) as error:
+        print(f"tmux-session-state: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

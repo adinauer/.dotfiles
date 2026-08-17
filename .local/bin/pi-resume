@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+
+LIB_DIR = Path(__file__).resolve().parent.parent / "lib"
+sys.path.insert(0, str(LIB_DIR))
+
+from tmux_session_state import ProfileError, load_session_profile  # noqa: E402
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pi-resume",
+        description="Resume a Pi session using its validated persistent launch profile.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("session_file", help="absolute or relative path to a Pi session JSONL file")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    try:
+        profile = load_session_profile(args.session_file)
+    except (OSError, ProfileError) as error:
+        print(f"pi-resume: {error}", file=sys.stderr)
+        return 2
+
+    command = ["pi", *profile.argv, "--session", str(profile.session_file)]
+    try:
+        os.execvp(command[0], command)
+    except OSError as error:
+        print(f"pi-resume: cannot execute pi: {error}", file=sys.stderr)
+        return 127
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
