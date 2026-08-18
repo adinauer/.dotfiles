@@ -83,6 +83,10 @@ vim.keymap.set("n", "<leader>r", ":e!<CR>", { noremap = true, silent = true })
 -- Open fzf file search
 vim.keymap.set("n", "<leader>o", ":FzfLua files<CR>", { noremap = true, silent = true })
 
+-- Open fzf buffer and tab search
+vim.keymap.set("n", "<leader>bb", ":FzfLua buffers<CR>", { noremap = true, silent = true })
+vim.keymap.set("n", "<leader>tt", ":FzfLua tabs<CR>", { noremap = true, silent = true })
+
 -- Search the current directory
 vim.keymap.set("n", "<leader>f", ":FzfLua live_grep<CR>", { noremap = true, silent = true })
 
