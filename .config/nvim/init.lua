@@ -93,6 +93,14 @@ vim.keymap.set("n", "<leader>f", ":FzfLua live_grep<CR>", { noremap = true, sile
 -- Open fzf git status (modified files)
 vim.keymap.set("n", "<leader>g", ":FzfLua git_status<CR>", { noremap = true, silent = true })
 
+-- Toggle Markdown rendering
+vim.keymap.set(
+    "n",
+    "<leader>mt",
+    ":RenderMarkdown toggle<CR>",
+    { noremap = true, silent = true, desc = "Toggle Markdown rendering" }
+)
+
 vim.g.airline_powerline_fonts = 1
 
 --[[
