@@ -101,6 +101,16 @@ vim.keymap.set(
     { noremap = true, silent = true, desc = "Toggle Markdown rendering" }
 )
 
+if vim.env.HOP_TOPIC_NVIM == "1" then
+    vim.keymap.set("n", "<leader>qq", function()
+        if #vim.api.nvim_list_uis() > 1 then
+            vim.cmd("detach")
+        else
+            vim.cmd("quit")
+        end
+    end, { noremap = true, silent = true, desc = "Close topic editor UI" })
+end
+
 vim.g.airline_powerline_fonts = 1
 
 --[[

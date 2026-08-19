@@ -191,6 +191,11 @@ parse_args() {
 current_topic_hint() {
   local raw=""
   if [[ -n "${TMUX:-}" ]]; then
+    raw="$(tmux display-message -p '#{@hop_topic}' 2>/dev/null || true)"
+    if [[ -n "$raw" ]]; then
+      printf '%s' "$raw"
+      return 0
+    fi
     raw="$(tmux display-message -p '#{window_name}' 2>/dev/null || true)"
   fi
   raw="${raw#sq: }"

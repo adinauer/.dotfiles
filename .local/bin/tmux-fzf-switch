@@ -8,6 +8,7 @@ SELF="$(realpath "$0")"
 _favorites_file="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-fzf-switch/favorites"
 _recently_finished_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-fzf-switch/recently-finished"
 _window_usage_bin="${TMUX_WINDOW_USAGE_BIN:-$HOME/.local/bin/tmux-window-usage}"
+_topic_workspace_bin="${TMUX_TOPIC_WORKSPACE_BIN:-$HOME/.local/bin/tmux-topic-workspace}"
 _favorites_today_seconds="${TMUX_FZF_TODAY_SECONDS:-43200}"
 _favorites_older_seconds="${TMUX_FZF_OLDER_SECONDS:-604800}"
 _recently_finished_seconds="${TMUX_FZF_RECENTLY_FINISHED_SECONDS:-43200}"
@@ -504,10 +505,10 @@ fi
 # --- Main: run fzf ---
 if [ "$favorites_mode" = true ]; then
   reload_command="$SELF --favorites --list"
-  header=$'favorite windows | enter: switch | ctrl-f: favorite/unfavorite\nctrl-r: rename | ctrl-t: move | ctrl-b: breakout | ctrl-a: archive'
+  header=$'favorite windows | enter: switch | ctrl-f: favorite/unfavorite | ctrl-o: topics\nctrl-r: rename | ctrl-t: move | ctrl-b: breakout | ctrl-a: archive'
 else
   reload_command="$SELF --list"
-  header=$'enter: switch | ctrl-f: favorite/unfavorite | ctrl-w: toggle sessions/all\nctrl-r: rename | ctrl-t: move | ctrl-b: breakout | ctrl-a: archive'
+  header=$'enter: switch | ctrl-f: favorite/unfavorite | ctrl-w: toggle sessions/all | ctrl-o: topics\nctrl-r: rename | ctrl-t: move | ctrl-b: breakout | ctrl-a: archive'
 fi
 
 # Find the line number of the current window (marked with ▸) for preselection
@@ -532,6 +533,7 @@ printf '%s' "$_list" | fzf \
     --bind="ctrl-b:execute($SELF --breakout {1})+reload($reload_command)" \
     --bind="ctrl-f:execute-silent($SELF --toggle-favorite {1})+reload($reload_command)" \
     --bind="ctrl-w:execute-silent($SELF --toggle-collapsed)+reload($reload_command)" \
+    --bind="ctrl-o:become($_topic_workspace_bin open)" \
     --preview='
       tag={1}
       case "$tag" in

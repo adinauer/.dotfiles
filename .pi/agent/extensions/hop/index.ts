@@ -11,7 +11,7 @@ type SelectedTopic = {
 	topic: string;
 	dir: string;
 	selectedAt: string;
-	source: "select" | "current" | "argument" | "tool";
+	source: "select" | "current" | "argument" | "tool" | "tmux";
 };
 
 type HopConfig = {
@@ -136,7 +136,33 @@ async function listTopics(featuresDir: string): Promise<string[]> {
 	return out.sort((a, b) => a.localeCompare(b));
 }
 
+async function tmuxTopic(pi: ExtensionAPI): Promise<SelectedTopic | undefined> {
+	if (!process.env.TMUX) return undefined;
+	const separator = "\x1f";
+	const result = await pi.exec(
+		"tmux",
+		["display-message", "-p", `#{@hop_topic}${separator}#{@hop_topic_dir}`],
+		{ timeout: 2000 },
+	);
+	if (result.code !== 0) return undefined;
+	const [topic = "", dir = ""] = result.stdout.trimEnd().split(separator);
+	if (!topic || !dir) return undefined;
+
+	try {
+		const cfg = await loadConfig();
+		const featuresDir = await fs.realpath(cfg.featuresDir);
+		const topicDir = await fs.realpath(dir);
+		const expectedDir = await fs.realpath(path.join(featuresDir, topic));
+		if (topicDir !== expectedDir || !topicDir.startsWith(`${featuresDir}${path.sep}`)) return undefined;
+		return { topic, dir: topicDir, source: "tmux", selectedAt: new Date().toISOString() };
+	} catch {
+		return undefined;
+	}
+}
+
 async function currentTopicHint(pi: ExtensionAPI): Promise<string | undefined> {
+	const metadataTopic = await tmuxTopic(pi);
+	if (metadataTopic) return metadataTopic.topic;
 	if (!process.env.TMUX) return undefined;
 	const result = await pi.exec("tmux", ["display-message", "-p", "#{window_name}"], { timeout: 2000 });
 	if (result.code !== 0) return undefined;
@@ -161,20 +187,24 @@ function storeTopic(pi: ExtensionAPI, ctx: ExtensionContext | ExtensionCommandCo
 	ctx.ui.setStatus("hop", `hop: ${topic.topic}`);
 }
 
-function restoreTopic(ctx: ExtensionContext): void {
+function restoreTopic(ctx: ExtensionContext): "selected" | "cleared" | "none" {
 	selectedTopic = undefined;
+	let state: "selected" | "cleared" | "none" = "none";
 	for (const entry of ctx.sessionManager.getBranch() as any[]) {
 		if (entry?.type !== "custom" || entry?.customType !== STATE_ENTRY_TYPE) continue;
 		if (entry?.data?.clearedAt) {
 			selectedTopic = undefined;
+			state = "cleared";
 			continue;
 		}
 		if (entry?.data?.topic && entry?.data?.dir) {
 			selectedTopic = entry.data as SelectedTopic;
+			state = "selected";
 		}
 	}
 
 	ctx.ui.setStatus("hop", selectedTopic ? `hop: ${selectedTopic.topic}` : undefined);
+	return state;
 }
 
 function fuzzyScore(value: string, query: string): number | undefined {
@@ -454,7 +484,7 @@ async function runTopicCommand(pi: ExtensionAPI, args: string, ctx: ExtensionCom
 
 	if (command === "current") {
 		const hint = await currentTopicHint(pi);
-		if (!hint) throw new Error("No current topic hint found in the tmux window name.");
+		if (!hint) throw new Error("No current topic hint found in tmux session metadata or the window name.");
 		const topic = await resolveTopic(hint, "current");
 		storeTopic(pi, ctx, topic);
 		ctx.ui.notify(`Selected hop topic: ${topicLabel(topic)}`, "success");
@@ -519,7 +549,9 @@ export default function hop(pi: ExtensionAPI) {
 	}));
 
 	pi.on("session_start", async (_event, ctx) => {
-		restoreTopic(ctx);
+		if (restoreTopic(ctx) !== "none") return;
+		const topic = await tmuxTopic(pi);
+		if (topic) storeTopic(pi, ctx, topic);
 	});
 
 	pi.on("before_agent_start", async (event) => {
@@ -582,7 +614,7 @@ export default function hop(pi: ExtensionAPI) {
 			}
 			if (action === "current") {
 				const hint = await currentTopicHint(pi);
-				if (!hint) throw new Error("No current topic hint found in the tmux window name.");
+				if (!hint) throw new Error("No current topic hint found in tmux session metadata or the window name.");
 				const topic = await resolveTopic(hint, "current");
 				storeTopic(pi, ctx, topic);
 				return { content: [{ type: "text", text: `Selected hop topic: ${topicLabel(topic)}` }], details: { selectedTopic: topic } };

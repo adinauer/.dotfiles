@@ -10,7 +10,7 @@ The global `hop` extension provides `/topic` and `/hop` commands in pi for selec
 ## Commands
 
 - `/topic` — select a feature topic using pi UI.
-- `/topic current` — select the topic inferred from the tmux window name.
+- `/topic current` — select the topic from tmux session metadata, falling back to the window name.
 - `/topic status` — show the currently selected topic.
 - `/topic clear` — clear the selected topic.
 - `/topic list` — fuzzy-search and select a feature topic using pi UI.
