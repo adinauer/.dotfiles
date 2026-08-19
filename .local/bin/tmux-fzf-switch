@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-SELF="$(realpath "$0")"
+SELF="${TMUX_FZF_SWITCH_BIN:-$HOME/.local/bin/tmux-fzf-switch}"
 _favorites_file="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-fzf-switch/favorites"
 _recently_finished_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-fzf-switch/recently-finished"
 _window_usage_bin="${TMUX_WINDOW_USAGE_BIN:-$HOME/.local/bin/tmux-window-usage}"
@@ -14,51 +14,10 @@ _favorites_older_seconds="${TMUX_FZF_OLDER_SECONDS:-604800}"
 _recently_finished_seconds="${TMUX_FZF_RECENTLY_FINISHED_SECONDS:-43200}"
 _recently_finished_limit="${TMUX_FZF_RECENTLY_FINISHED_LIMIT:-10}"
 
-declare -A _window_usage_ids=()
-declare -A _favorite_ids=()
-
 ensure_favorites_file() {
+  [ -f "$_favorites_file" ] && return
   mkdir -p "$(dirname "$_favorites_file")"
-  touch "$_favorites_file"
-}
-
-window_usage_id() {
-  local wid="$1"
-  if [ "${_window_usage_ids[$wid]+set}" = set ]; then
-    printf '%s\n' "${_window_usage_ids[$wid]}"
-  else
-    tmux show-options -wqv -t "$wid" @tmux_window_usage_id 2>/dev/null || true
-  fi
-}
-
-load_favorites() {
-  local usage_id
-  _favorite_ids=()
-  while IFS= read -r usage_id; do
-    [ -n "$usage_id" ] && _favorite_ids["$usage_id"]=1
-  done < "$_favorites_file"
-}
-
-is_favorite() {
-  local usage_id
-  usage_id=$(window_usage_id "$1")
-  [ -n "$usage_id" ] && [ "${_favorite_ids[$usage_id]+set}" = set ]
-}
-
-migrate_favorites() {
-  ensure_favorites_file
-  local tmp value usage_id
-  tmp=$(mktemp)
-  while IFS= read -r value; do
-    if [[ "$value" =~ ^uw_[0-9a-f]{32}$ ]]; then
-      printf '%s\n' "$value" >> "$tmp"
-    elif [[ "$value" == @* ]]; then
-      usage_id=$(window_usage_id "$value")
-      [ -n "$usage_id" ] && printf '%s\n' "$usage_id" >> "$tmp"
-    fi
-  done < "$_favorites_file"
-  sort -u "$tmp" > "$_favorites_file"
-  rm -f "$tmp"
+  : > "$_favorites_file"
 }
 
 # --- Subcommands called by fzf bindings ---
@@ -79,17 +38,16 @@ if [ "${1:-}" = "--toggle-favorite" ]; then
       sname="${rest%%:*}"
       idx="${rest##*:}"
       wid=$(tmux display-message -t "$sname:$idx" -p '#{window_id}')
-      migrate_favorites
-      load_favorites
+      ensure_favorites_file
       usage_id=$("$_window_usage_bin" logical-id "$wid")
       [ -n "$usage_id" ] || exit 1
-      tmp=$(mktemp)
-      if is_favorite "$wid"; then
+      if grep -Fxq "$usage_id" "$_favorites_file"; then
+        tmp=$(mktemp)
         grep -Fxv "$usage_id" "$_favorites_file" > "$tmp" || true
+        mv "$tmp" "$_favorites_file"
       else
-        { cat "$_favorites_file"; printf '%s\n' "$usage_id"; } | sort -u > "$tmp"
+        printf '%s\n' "$usage_id" >> "$_favorites_file"
       fi
-      mv "$tmp" "$_favorites_file"
       ;;
   esac
   exit 0
@@ -119,83 +77,10 @@ if [ "${1:-}" = "--list" ]; then
   # Use TAB as field separator — window/session names can legitimately contain '|'
   SEP=$'\t'
   _live_windows_file=$(mktemp)
-  tmux list-windows -a -F "#{window_id}${SEP}#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{@tmux_window_usage_id}" > "$_live_windows_file"
+  tmux list-windows -a -F "#{window_id}${SEP}#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{@tmux_window_usage_id}${SEP}#{window_active}" \
+    | sort -t "$SEP" -k2,2 -k4,4n > "$_live_windows_file"
   trap 'rm -f "$_live_windows_file"' EXIT
-  while IFS="$SEP" read -r wid _sid _sname _idx _name _path usage_id; do
-    [ -n "${wid:-}" ] && _window_usage_ids["$wid"]="$usage_id"
-  done < "$_live_windows_file"
-  migrate_favorites
-  load_favorites
-
-  format_duration() {
-    seconds="${1:-0}"
-    if [ "$seconds" -ge 3600 ]; then
-      printf '%dh%02dm' "$((seconds / 3600))" "$(((seconds % 3600) / 60))"
-    else
-      printf '%dm' "$(((seconds + 59) / 60))"
-    fi
-  }
-
-  print_window_by_id() {
-    wid="$1"
-    usage="${2:-}"
-    metadata=$(awk -F "$SEP" -v wid="$wid" '$1 == wid {print; exit}' "$_live_windows_file")
-    [ -n "$metadata" ] || return 1
-
-    IFS="$SEP" read -r actual_wid sid sname idx name path usage_id <<EOF
-$metadata
-EOF
-    [ "$actual_wid" = "$wid" ] || return 1
-
-    num="${sid#\$}"
-    if [ "$sname" != "$num" ] && [ -n "$sname" ]; then
-      label="${num}: ${sname}"
-    else
-      label="${num}"
-    fi
-
-    path=$(echo "$path" | sed "s|^$HOME|~|")
-    if [ ${#path} -gt 40 ]; then
-      path="…${path: -39}"
-    fi
-
-    marker="  "
-    if [ "$wid" = "$current_window" ]; then
-      marker="▸ "
-    fi
-
-    favorite_marker="  "
-    if is_favorite "$wid"; then
-      favorite_marker="★ "
-    fi
-
-    usage_label=""
-    if [ -n "$usage" ]; then
-      usage_label=$(printf '\033[35m%s\033[0m  ' "$usage")
-    fi
-
-    printf "w:%s:%s\t%s%s%s\x1b[1;34m%s\x1b[0m  \x1b[33m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
-      "$sname" "$idx" "$marker" "$favorite_marker" "$usage_label" "$label" "$idx" "$name" "$path"
-  }
-
-  print_usage_section() {
-    title="$1"
-    section="$2"
-    usage_file="$3"
-    listed_file="$4"
-
-    printf "h:%s\t\x1b[1;34m━━ %s ━━\x1b[0m\n" "$title" "$title"
-
-    awk -F "$SEP" -v section="$section" '$1 == section {print $2 "\t" $3}' "$usage_file" | while IFS="$SEP" read -r wid seconds; do
-      [ -n "${wid:-}" ] || continue
-      if grep -Fxq "$wid" "$listed_file" 2>/dev/null; then
-        continue
-      fi
-      if print_window_by_id "$wid" "$(format_duration "$seconds")"; then
-        printf '%s\n' "$wid" >> "$listed_file"
-      fi
-    done
-  }
+  ensure_favorites_file
 
   if [ "$favorites_mode" = true ]; then
     usage_file=$(mktemp)
@@ -206,15 +91,22 @@ EOF
       TMUX_WINDOW_USAGE_SKIP_REFRESH=1 "$_window_usage_bin" sections "$_favorites_today_seconds" "$_favorites_older_seconds" > "$usage_file" || true
     fi
 
-    mkdir -p "$_recently_finished_dir"
+    [ -d "$_recently_finished_dir" ] || mkdir -p "$_recently_finished_dir"
+    declare -A pane_windows=()
+    while IFS="$SEP" read -r pane_id wid; do
+      [ -n "${pane_id:-}" ] && pane_windows["$pane_id"]="$wid"
+    done < <(tmux list-panes -a -F "#{pane_id}${SEP}#{window_id}")
+
     now=$(date +%s)
     for marker in "$_recently_finished_dir"/*; do
       [ -f "$marker" ] || continue
       pane_id="%${marker##*/}"
-      finished_at=$(cat "$marker" 2>/dev/null || true)
+      finished_at=""
+      IFS= read -r finished_at < "$marker" || true
+      wid="${pane_windows[$pane_id]:-}"
       if ! [[ "$finished_at" =~ ^[0-9]+$ ]] \
         || [ $((now - finished_at)) -gt "$_recently_finished_seconds" ] \
-        || ! wid=$(tmux display-message -p -t "$pane_id" '#{window_id}' 2>/dev/null); then
+        || [ -z "$wid" ]; then
         rm -f "$marker"
         continue
       fi
@@ -355,93 +247,88 @@ EOF
     exit 0
   fi
 
-  declare -A _window_usage_seconds=()
-  _window_usage_max=0
+  usage_file=$(mktemp)
+  trap 'rm -f "$_live_windows_file" "$usage_file"' EXIT
   if [ -x "$_window_usage_bin" ]; then
-    while IFS="$SEP" read -r section wid seconds; do
-      [ "$section" = "today" ] || continue
-      [[ "$seconds" =~ ^[0-9]+$ ]] || continue
-      _window_usage_seconds["$wid"]="$seconds"
-      if [ "$seconds" -gt "$_window_usage_max" ]; then
-        _window_usage_max="$seconds"
-      fi
-    done < <(TMUX_WINDOW_USAGE_SKIP_REFRESH=1 "$_window_usage_bin" sections "$_favorites_today_seconds" "$_favorites_older_seconds" 2>/dev/null || true)
+    TMUX_WINDOW_USAGE_SKIP_REFRESH=1 "$_window_usage_bin" sections "$_favorites_today_seconds" "$_favorites_older_seconds" > "$usage_file" 2>/dev/null || true
   fi
 
-  usage_meter() {
-    local wid seconds filled i meter
-    wid="$1"
-    seconds="${_window_usage_seconds[$wid]:-0}"
-    filled=0
-    if [ "$_window_usage_max" -gt 0 ] && [ "$seconds" -gt 0 ]; then
-      filled=$(((seconds * 5 + _window_usage_max - 1) / _window_usage_max))
-      [ "$filled" -lt 1 ] && filled=1
-    fi
-
-    meter=""
-    for i in 1 2 3 4 5; do
-      if [ "$i" -le "$filled" ]; then
-        meter+=$'\x1b[35m●\x1b[0m'
-      else
-        meter+=$'\x1b[90m○\x1b[0m'
-      fi
-    done
-    printf '%s  ' "$meter"
-  }
-
-  tmux list-sessions -F "#{session_id}${SEP}#{session_name}" | sort | while IFS="$SEP" read -r sid sname; do
-    num="${sid#\$}"
-    if [ "$sname" != "$num" ] && [ -n "$sname" ]; then
-      label="${num}: ${sname}"
-    else
-      label="${num}"
-    fi
-
-    if [ "$collapsed" = true ]; then
-      # Show only the active window per session, on one line
-      tmux list-windows -t "$sname" -F "#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{window_id}${SEP}#{?window_active,*,}" | while IFS="$SEP" read -r idx name path wid active; do
-        [ "$active" = "*" ] || continue
-        path=$(echo "$path" | sed "s|^$HOME|~|")
-        if [ ${#path} -gt 40 ]; then
-          path="…${path: -39}"
-        fi
-        marker="  "
-        if [ "$wid" = "$current_window" ]; then
-          marker="▸ "
-        fi
-        favorite_marker="  "
-        if is_favorite "$wid"; then
-          favorite_marker="★ "
-        fi
-        meter=$(usage_meter "$wid")
-        printf "w:%s:%s\t%s%s%s\x1b[1;34m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
-          "$sname" "$idx" "$meter" "$marker" "$favorite_marker" "$label" "$name" "$path"
-      done
-    else
-      printf "s:%s\t\x1b[1;34m━━ %s ━━\x1b[0m\n" "$sname" "$label"
-
-      tmux list-windows -t "$sname" -F "#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{window_id}${SEP}#{?window_active,*,}" | while IFS="$SEP" read -r idx name path wid active; do
-        favorite_marker="  "
-        if is_favorite "$wid"; then
-          favorite_marker="★ "
-        fi
-
-        path=$(echo "$path" | sed "s|^$HOME|~|")
-        if [ ${#path} -gt 40 ]; then
-          path="…${path: -39}"
-        fi
-
-        marker="  "
-        if [ "$wid" = "$current_window" ]; then
-          marker="▸ "
-        fi
-
-        meter=$(usage_meter "$wid")
-        printf "w:%s:%s\t%s%s%s\x1b[33m%s\x1b[0m  \x1b[97m%s\x1b[0m  \x1b[36m%s\x1b[0m\n" \
-          "$sname" "$idx" "$meter" "$marker" "$favorite_marker" "$idx" "$name" "$path"
-      done
-    fi
-  done
+  awk -F "$SEP" \
+    -v collapsed="$collapsed" \
+    -v current_window="$current_window" \
+    -v favorites_file="$_favorites_file" \
+    -v home="$HOME" \
+    -v usage_file="$usage_file" '
+    function color(code, text) { return sprintf("%c[%sm%s%c[0m", 27, code, text, 27) }
+    function short_path(path) {
+      sub("^" home, "~", path)
+      if (length(path) > 40) path = "…" substr(path, length(path) - 38)
+      return path
+    }
+    function session_label(sid, sname, num) {
+      num = sid
+      sub(/^\$/, "", num)
+      return sname != num && sname != "" ? num ": " sname : num
+    }
+    function usage_meter(wid, seconds, filled, i, meter) {
+      seconds = today_seconds[wid] + 0
+      filled = 0
+      if (today_max > 0 && seconds > 0) {
+        filled = int((seconds * 5 + today_max - 1) / today_max)
+        if (filled < 1) filled = 1
+      }
+      meter = ""
+      for (i = 1; i <= 5; i++) {
+        meter = meter (i <= filled ? color("35", "●") : color("90", "○"))
+      }
+      return meter "  "
+    }
+    FILENAME == favorites_file {
+      if ($1 != "") favorite[$1] = 1
+      next
+    }
+    FILENAME == usage_file {
+      if ($1 == "today") {
+        today_seconds[$2] = $3
+        if ($3 + 0 > today_max) today_max = $3 + 0
+      }
+      next
+    }
+    {
+      row_count++
+      wid[row_count] = $1
+      sid[row_count] = $2
+      sname[row_count] = $3
+      idx[row_count] = $4
+      name[row_count] = $5
+      path[row_count] = $6
+      usage_id[row_count] = $7
+      active[row_count] = $8
+    }
+    END {
+      for (row = 1; row <= row_count; row++) {
+        if (collapsed == "true" && active[row] != "1") continue
+        label = session_label(sid[row], sname[row])
+        if (collapsed != "true" && !(sname[row] in session_printed)) {
+          printf "s:%s\t%s\n", sname[row], color("1;34", "━━ " label " ━━")
+          session_printed[sname[row]] = 1
+        }
+        marker = wid[row] == current_window ? "▸ " : "  "
+        favorite_marker = usage_id[row] in favorite ? "★ " : "  "
+        meter = usage_meter(wid[row])
+        display_path = short_path(path[row])
+        if (collapsed == "true") {
+          printf "w:%s:%s\t%s%s%s%s  %s  %s\n", \
+            sname[row], idx[row], meter, marker, favorite_marker, color("1;34", label), \
+            color("97", name[row]), color("36", display_path)
+        } else {
+          printf "w:%s:%s\t%s%s%s%s  %s  %s\n", \
+            sname[row], idx[row], meter, marker, favorite_marker, color("33", idx[row]), \
+            color("97", name[row]), color("36", display_path)
+        }
+      }
+    }
+  ' "$_favorites_file" "$usage_file" "$_live_windows_file"
   exit 0
 fi
 
