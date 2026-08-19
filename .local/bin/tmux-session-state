@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,11 +31,22 @@ SAVE_INTERVAL_SECONDS = 30
 RETENTION_COUNT = 20
 RESTORE_MARKER = "@tmux_session_state_restore_pid"
 FIELD_SEPARATOR = "\x1f"
-METADATA_KEYS = (
+PI_METADATA_KEYS = (
     "@ai_session_id",
     "@ai_session_file",
     "@ai_session_pid",
     "@ai_session_process_started",
+)
+NVIM_METADATA_KEYS = (
+    "@nvim_restore_version",
+    "@nvim_restore_kind",
+    "@nvim_pid",
+)
+TOPIC_METADATA_KEYS = ("@hop_topic", "@hop_topic_dir")
+TOPIC_LIVE_METADATA_KEYS = (
+    "@hop_nvim_server",
+    "@hop_notes_window_id",
+    "@hop_notes_pane_id",
 )
 
 
@@ -122,6 +134,12 @@ class Tmux:
             return None
         return result.stdout.rstrip("\n")
 
+    def session_option(self, session_id: str, key: str) -> str | None:
+        result = self.command("show-options", "-qv", "-t", session_id, key, check=False)
+        if result.returncode != 0:
+            return None
+        return result.stdout.rstrip("\n")
+
     def global_option(self, key: str) -> str | None:
         result = self.command("show-options", "-gqv", key, check=False)
         if result.returncode != 0:
@@ -198,8 +216,83 @@ def parse_int(value: str, label: str) -> int:
         raise StateError(f"tmux returned invalid {label}: {value}") from error
 
 
+def process_is_descendant(pid: int, ancestor_pid: int) -> bool:
+    current = pid
+    seen: set[int] = set()
+    while current > 1 and current not in seen and current != ancestor_pid:
+        seen.add(current)
+        info = process_info(current)
+        if info is None:
+            return False
+        current = info[0]
+    return current == ancestor_pid
+
+
+def configured_features_dir() -> Path:
+    override = os.environ.get("HOP_FEATURES_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    configured = "~/dev/obsidian/Sentry/Features"
+    config_path = Path(os.environ.get("HOP_CONFIG_PATH", "~/.hop.conf")).expanduser()
+    try:
+        lines = config_path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key == "features_dir":
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            configured = value
+    return Path(configured).expanduser().resolve()
+
+
+def validate_topic_values(name: Any, directory: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(name, str) or not isinstance(directory, str) or not name or not directory:
+        return None, "incomplete Hop topic metadata"
+    if name == "." or name.startswith("/") or any(
+        not component or component in (".", "..") for component in name.split("/")
+    ):
+        return None, "invalid Hop topic name"
+    if any(character in name for character in ("\n", "\r", FIELD_SEPARATOR)):
+        return None, "invalid Hop topic name"
+
+    root = configured_features_dir()
+    expected = (root / name).resolve()
+    topic_dir = Path(directory)
+    if not topic_dir.is_absolute() or topic_dir.resolve() != topic_dir or topic_dir != expected:
+        return None, "Hop topic directory does not match the configured topic"
+    try:
+        topic_dir.relative_to(root)
+    except ValueError:
+        return None, "Hop topic directory escapes the configured features directory"
+    return {"version": 1, "name": name, "directory": str(topic_dir)}, None
+
+
+def topic_runtime_dir() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return (Path(runtime) / "hop-topic-nvim").resolve()
+    return Path(f"/tmp/hop-topic-nvim-{os.getuid()}").resolve()
+
+
+def nvim_executable() -> str | None:
+    return shutil.which(os.environ.get("TMUX_SESSION_STATE_NVIM_BIN", "nvim"))
+
+
+def topic_workspace_path() -> Path:
+    return Path("~/.local/bin/tmux-topic-workspace").expanduser().resolve()
+
+
+def warning_shell_path() -> Path:
+    return Path("~/.local/bin/tmux-session-state-warning-shell").expanduser().resolve()
+
+
 def validate_pi_pane(tmux: Tmux, pane: dict[str, Any]) -> tuple[dict[str, str] | None, str | None]:
-    values = {key: tmux.pane_option(pane["sourceId"], key) for key in METADATA_KEYS}
+    values = {key: tmux.pane_option(pane["sourceId"], key) for key in PI_METADATA_KEYS}
     if not any(values.values()):
         return None, None
     if not all(values.values()):
@@ -219,22 +312,12 @@ def validate_pi_pane(tmux: Tmux, pane: dict[str, Any]) -> tuple[dict[str, str] |
     info = process_info(pid)
     if info is None:
         return None, "Pi PID is not alive"
-    ppid, tty, actual_started = info
+    _ppid, tty, actual_started = info
     if actual_started != recorded_started:
         return None, "Pi PID start time does not match"
     if Path(pane["tty"]).name != Path(tty).name:
         return None, "Pi PID does not own the pane TTY"
-
-    pane_pid = pane["panePid"]
-    ancestor = pid
-    seen: set[int] = set()
-    while ancestor > 1 and ancestor not in seen and ancestor != pane_pid:
-        seen.add(ancestor)
-        ancestor_info = process_info(ancestor)
-        if ancestor_info is None:
-            break
-        ancestor = ancestor_info[0]
-    if ancestor != pane_pid:
+    if not process_is_descendant(pid, pane["panePid"]):
         return None, "Pi PID is not in the pane process tree"
 
     try:
@@ -246,6 +329,69 @@ def validate_pi_pane(tmux: Tmux, pane: dict[str, Any]) -> tuple[dict[str, str] |
         "sessionId": profile.session_id,
         "sessionFile": str(profile.session_file),
     }, None
+
+
+def validate_nvim_pane(
+    tmux: Tmux,
+    pane: dict[str, Any],
+    topic: dict[str, Any] | None,
+) -> tuple[dict[str, str] | None, str | None]:
+    values = {key: tmux.pane_option(pane["sourceId"], key) for key in NVIM_METADATA_KEYS}
+    if not any(values.values()):
+        return None, None
+    if not all(values.values()):
+        return None, "incomplete Neovim metadata"
+    if values["@nvim_restore_version"] != "1":
+        return None, "unsupported Neovim metadata version"
+    kind = values["@nvim_restore_kind"]
+    if kind not in ("generic", "hop-topic"):
+        return None, "invalid Neovim restore kind"
+    try:
+        pid = int(values["@nvim_pid"] or "")
+    except ValueError:
+        return None, "Neovim PID is invalid"
+    if not pid_alive(pid):
+        return None, "Neovim PID is not alive"
+    if not process_is_descendant(pid, pane["panePid"]):
+        return None, "Neovim PID is not in the pane process tree"
+    if kind == "generic":
+        return {"type": "nvim"}, None
+
+    if topic is None:
+        return None, "topic Neovim pane has no valid session topic"
+    live = {key: tmux.session_option(pane["sessionId"], key) for key in TOPIC_LIVE_METADATA_KEYS}
+    if not all(live.values()):
+        return None, "incomplete live Hop editor metadata"
+    if live["@hop_notes_window_id"] != pane["windowId"]:
+        return None, "Hop notes window ID does not match"
+    if live["@hop_notes_pane_id"] != pane["sourceId"]:
+        return None, "Hop notes pane ID does not match"
+    socket_value = live["@hop_nvim_server"]
+    assert socket_value is not None
+    socket_path = Path(socket_value)
+    if not socket_path.is_absolute() or not socket_path.is_socket():
+        return None, "Hop Neovim socket path is invalid"
+    try:
+        socket_path.resolve().relative_to(topic_runtime_dir())
+    except ValueError:
+        return None, "Hop Neovim socket is outside the controlled runtime directory"
+    nvim = nvim_executable()
+    if nvim is None:
+        return None, "nvim is unavailable for Hop socket validation"
+    result = subprocess.run(
+        [nvim, "--server", str(socket_path), "--remote-expr", "getpid()"],
+        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        server_pid = int(result.stdout.strip())
+    except ValueError:
+        server_pid = -1
+    if result.returncode != 0 or server_pid != pid:
+        return None, "Hop Neovim socket PID does not match"
+    return {"type": "hop-topic-nvim"}, None
 
 
 def marker_is_live(tmux: Tmux) -> bool:
@@ -292,8 +438,10 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
         ),
     )
 
+    warnings: list[str] = []
     sessions: list[dict[str, Any]] = []
     sessions_by_id: dict[str, dict[str, Any]] = {}
+    topic_claims: dict[str, dict[str, Any]] = {}
     for source_id, name, created, activity, attached in sessions_rows:
         session = {
             "sourceId": source_id,
@@ -303,8 +451,31 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
             "attached": parse_int(attached, "session attached count"),
             "windows": [],
         }
+        topic, warning = validate_topic_values(
+            tmux.session_option(source_id, "@hop_topic"),
+            tmux.session_option(source_id, "@hop_topic_dir"),
+        )
+        if topic is not None:
+            topic_claims[source_id] = topic
+        elif warning and any(tmux.session_option(source_id, key) for key in TOPIC_METADATA_KEYS):
+            warnings.append(f"{source_id}: Hop topic identity omitted: {warning}")
         sessions.append(session)
         sessions_by_id[source_id] = session
+
+    duplicate_topic_sessions: set[str] = set()
+    for key in ("name", "directory"):
+        owners: dict[str, list[str]] = {}
+        for session_id, topic in topic_claims.items():
+            owners.setdefault(topic[key], []).append(session_id)
+        for value, session_ids in owners.items():
+            if len(session_ids) > 1:
+                duplicate_topic_sessions.update(session_ids)
+                warnings.append(
+                    f"duplicate Hop topic {key} {value!r} claimed by {', '.join(session_ids)}; identity omitted"
+                )
+    for session_id, topic in topic_claims.items():
+        if session_id not in duplicate_topic_sessions:
+            sessions_by_id[session_id]["topic"] = topic
 
     windows: list[dict[str, Any]] = []
     windows_by_id: dict[str, dict[str, Any]] = {}
@@ -327,7 +498,6 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
             windows_by_id[window_id] = window
             windows.append(window)
 
-    warnings: list[str] = []
     seen_panes: set[str] = set()
     for session_id, window_id, pane_id, index, cwd, active, tty, pane_pid in pane_rows:
         if pane_id in seen_panes:
@@ -338,17 +508,26 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
             raise StateError(f"pane references unknown window {window_id}")
         pane = {
             "sourceId": pane_id,
+            "sessionId": session_id,
+            "windowId": window_id,
             "index": parse_int(index, "pane index"),
             "cwd": cwd,
             "tty": tty,
             "panePid": parse_int(pane_pid, "pane PID"),
             "restore": {"type": "shell"},
         }
-        restore, warning = validate_pi_pane(tmux, pane)
-        if restore is not None:
-            pane["restore"] = restore
-        elif warning:
-            warnings.append(f"{pane_id}: restored as shell: {warning}")
+        pi_restore, pi_warning = validate_pi_pane(tmux, pane)
+        nvim_restore, nvim_warning = validate_nvim_pane(
+            tmux, pane, sessions_by_id[session_id].get("topic")
+        )
+        if pi_warning or nvim_warning:
+            warnings.append(f"{pane_id}: restored as shell: {pi_warning or nvim_warning}")
+        elif pi_restore is not None and nvim_restore is not None:
+            warnings.append(f"{pane_id}: restored as shell: conflicting application metadata")
+        elif pi_restore is not None:
+            pane["restore"] = pi_restore
+        elif nvim_restore is not None:
+            pane["restore"] = nvim_restore
         window["panes"].append(pane)
         if active == "1":
             window["activePaneId"] = pane_id
@@ -358,6 +537,8 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
         if window["activePaneId"] is None and window["panes"]:
             window["activePaneId"] = window["panes"][0]["sourceId"]
         for pane in window["panes"]:
+            pane.pop("sessionId", None)
+            pane.pop("windowId", None)
             pane.pop("tty", None)
             pane.pop("panePid", None)
 
@@ -454,7 +635,7 @@ def save(tmux: Tmux, identity: ServerIdentity, *, quiet: bool = False) -> Path |
         raise StateError("tmux server generation changed during snapshot")
     path = atomic_write_snapshot(snapshot, identity.generation)
     if not quiet:
-        sessions, windows, panes, _pi = snapshot_counts(snapshot)
+        sessions, windows, panes, _pi, _nvim, _topic_nvim = snapshot_counts(snapshot)
         print(f"Saved {sessions} sessions, {windows} windows, {panes} panes to {path}")
     return path
 
@@ -491,6 +672,8 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
 
     session_ids: set[str] = set()
     session_names: set[str] = set()
+    topic_names: set[str] = set()
+    topic_directories: set[str] = set()
     pane_ids: set[str] = set()
     window_definitions: dict[str, dict[str, Any]] = {}
     for session in sessions:
@@ -501,6 +684,20 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
             raise StateError(f"{label}: duplicate or empty session identity")
         session_ids.add(session_id)
         session_names.add(name)
+
+        topic = session.get("topic")
+        if topic is not None:
+            require(topic, dict, "topic")
+            if topic.get("version") != 1:
+                raise StateError(f"{label}: unsupported topic metadata version")
+            validated_topic, topic_error = validate_topic_values(topic.get("name"), topic.get("directory"))
+            if validated_topic is None:
+                raise StateError(f"{label}: {topic_error}")
+            if validated_topic["name"] in topic_names or validated_topic["directory"] in topic_directories:
+                raise StateError(f"{label}: duplicate topic identity")
+            topic_names.add(validated_topic["name"])
+            topic_directories.add(validated_topic["directory"])
+
         windows = require(session.get("windows"), list, "session windows")
         if not windows:
             raise StateError(f"{label}: session {name} has no windows")
@@ -519,6 +716,13 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
             panes = require(window.get("panes"), list, "window panes")
             if not panes:
                 raise StateError(f"{label}: window {window_id} has no panes")
+            if any(
+                isinstance(pane, dict)
+                and isinstance(pane.get("restore"), dict)
+                and pane["restore"].get("type") == "hop-topic-nvim"
+                for pane in panes
+            ) and topic is None:
+                raise StateError(f"{label}: topic Neovim pane has no session topic")
 
             definition = {key: value for key, value in window.items() if key not in ("index", "active")}
             previous = window_definitions.get(window_id)
@@ -545,7 +749,7 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
                 if restore_type == "pi":
                     require(restore.get("sessionId"), str, "Pi session ID")
                     require(restore.get("sessionFile"), str, "Pi session file")
-                elif restore_type != "shell":
+                elif restore_type not in ("shell", "nvim", "hop-topic-nvim"):
                     raise StateError(f"{label}: unsupported pane restore type")
             if window.get("activePaneId") not in {pane["sourceId"] for pane in panes}:
                 raise StateError(f"{label}: invalid active pane for {window_id}")
@@ -613,11 +817,13 @@ def coalesce_linked_windows(snapshot: dict[str, Any]) -> None:
                     window[key] = value
 
 
-def snapshot_counts(snapshot: dict[str, Any]) -> tuple[int, int, int, int]:
+def snapshot_counts(snapshot: dict[str, Any]) -> tuple[int, int, int, int, int, int]:
     windows = unique_windows(snapshot)
     panes = [pane for window in windows for pane in window["panes"]]
     pi_panes = sum(pane["restore"]["type"] == "pi" for pane in panes)
-    return len(snapshot["sessions"]), len(windows), len(panes), pi_panes
+    nvim_panes = sum(pane["restore"]["type"] == "nvim" for pane in panes)
+    topic_nvim_panes = sum(pane["restore"]["type"] == "hop-topic-nvim" for pane in panes)
+    return len(snapshot["sessions"]), len(windows), len(panes), pi_panes, nvim_panes, topic_nvim_panes
 
 
 def format_saved_at(value: str) -> str:
@@ -668,6 +874,49 @@ def unique_name(base: str, used: set[str], suffix: str = "-restored") -> str:
     return candidate
 
 
+def live_topic_identities(
+    tmux: Tmux,
+    topology: dict[str, Any],
+    bootstrap: dict[str, str] | None,
+) -> list[dict[str, Any]]:
+    topics: list[dict[str, Any]] = []
+    for session_id, _name in topology["sessions"]:
+        if bootstrap and session_id == bootstrap["sessionId"]:
+            continue
+        topic, _warning = validate_topic_values(
+            tmux.session_option(session_id, "@hop_topic"),
+            tmux.session_option(session_id, "@hop_topic_dir"),
+        )
+        if topic is not None:
+            topics.append(topic)
+    return topics
+
+
+def warning_restore(reason: str, detail: str, application: str) -> dict[str, str]:
+    return {
+        "type": "warning-shell",
+        "reason": reason,
+        "detail": detail,
+        "application": application,
+    }
+
+
+def downgrade_topic_panes(
+    session: dict[str, Any],
+    reason: str,
+    detail: str,
+    warnings: list[str],
+) -> None:
+    seen: set[str] = set()
+    for window in session["windows"]:
+        for pane in window["panes"]:
+            if pane["sourceId"] in seen or pane["restore"]["type"] != "hop-topic-nvim":
+                continue
+            seen.add(pane["sourceId"])
+            pane["restore"] = warning_restore(reason, detail, "Topic Neovim")
+            warnings.append(f"{pane['sourceId']}: topic Neovim restored as warning shell: {detail}")
+
+
 def prepare_restore(
     snapshot: dict[str, Any],
     tmux: Tmux,
@@ -684,19 +933,70 @@ def prepare_restore(
     for session in prepared["sessions"]:
         final_names[session["sourceId"]] = unique_name(session["name"], used_names)
 
-    launcher = Path("~/.local/bin/pi-resume").expanduser().resolve()
-    launcher_available = launcher.is_file() and os.access(launcher, os.X_OK)
+    live_topics = live_topic_identities(tmux, topology, bootstrap)
+    nvim_available = nvim_executable() is not None
+    topic_launcher = topic_workspace_path()
+    topic_launcher_available = topic_launcher.is_file() and os.access(topic_launcher, os.X_OK)
+    for session in prepared["sessions"]:
+        topic = session.get("topic")
+        if topic is None:
+            continue
+        conflict = next(
+            (
+                live
+                for live in live_topics
+                if live["name"] == topic["name"] or live["directory"] == topic["directory"]
+            ),
+            None,
+        )
+        if conflict is not None:
+            session.pop("topic")
+            downgrade_topic_panes(session, "topic-conflict", topic["name"], warnings)
+            warnings.append(
+                f"session {session['name']}: topic {topic['name']!r} is already assigned; binding omitted"
+            )
+            continue
+        if not Path(topic["directory"]).is_dir():
+            warnings.append(
+                f"session {session['name']}: topic directory {topic['directory']!r} is unavailable; binding preserved"
+            )
+            downgrade_topic_panes(
+                session, "missing-topic-directory", topic["directory"], warnings
+            )
+        elif not nvim_available:
+            downgrade_topic_panes(session, "missing-nvim", "nvim", warnings)
+        elif not topic_launcher_available:
+            downgrade_topic_panes(
+                session, "missing-topic-workspace", str(topic_launcher), warnings
+            )
+
+    pi_launcher = Path("~/.local/bin/pi-resume").expanduser().resolve()
+    pi_launcher_available = pi_launcher.is_file() and os.access(pi_launcher, os.X_OK)
     seen_session_files: set[Path] = set()
     for window in unique_windows(prepared):
         for pane in window["panes"]:
-            cwd = Path(pane["cwd"])
-            if not cwd.is_absolute() or not cwd.is_dir():
-                warnings.append(f"{pane['sourceId']}: cwd {pane['cwd']!r} is unavailable; using {Path.home()}")
-                pane["cwd"] = str(Path.home())
             restore = pane["restore"]
+            original_cwd = pane["cwd"]
+            cwd = Path(original_cwd)
+            if not cwd.is_absolute() or not cwd.is_dir():
+                pane["cwd"] = str(Path.home())
+                if restore["type"] in ("nvim", "hop-topic-nvim"):
+                    pane["restore"] = warning_restore("missing-cwd", original_cwd, "Neovim")
+                    warnings.append(
+                        f"{pane['sourceId']}: cwd {original_cwd!r} is unavailable; Neovim restored as warning shell"
+                    )
+                    continue
+                warnings.append(
+                    f"{pane['sourceId']}: cwd {original_cwd!r} is unavailable; using {Path.home()}"
+                )
+            if restore["type"] == "nvim":
+                if not nvim_available:
+                    pane["restore"] = warning_restore("missing-nvim", "nvim", "Neovim")
+                    warnings.append(f"{pane['sourceId']}: nvim is unavailable; restored as warning shell")
+                continue
             if restore["type"] != "pi":
                 continue
-            if not launcher_available:
+            if not pi_launcher_available:
                 warnings.append(f"{pane['sourceId']}: pi-resume is unavailable; restored as shell")
                 pane["restore"] = {"type": "shell"}
                 continue
@@ -716,20 +1016,32 @@ def prepare_restore(
 
 
 def print_restore_tree(snapshot: dict[str, Any], final_names: dict[str, str], warnings: list[str]) -> None:
+    labels = {
+        "shell": "shell",
+        "pi": "Pi",
+        "nvim": "Neovim",
+        "hop-topic-nvim": "Topic Neovim",
+    }
     for session_index, session in enumerate(snapshot["sessions"]):
         session_prefix = "└─" if session_index == len(snapshot["sessions"]) - 1 else "├─"
         final_name = final_names[session["sourceId"]]
         renamed = f" (as {final_name})" if final_name != session["name"] else ""
-        print(f"{session_prefix} session {session['name']}{renamed}")
+        topic = f" [topic: {session['topic']['name']}]" if session.get("topic") else ""
+        print(f"{session_prefix} session {session['name']}{renamed}{topic}")
         for window_index, window in enumerate(session["windows"]):
             branch = "   " if session_index == len(snapshot["sessions"]) - 1 else "│  "
             window_prefix = "└─" if window_index == len(session["windows"]) - 1 else "├─"
             print(f"{branch}{window_prefix} window {window['index']}: {window['name']}")
             for pane in window["panes"]:
-                kind = "Pi" if pane["restore"]["type"] == "pi" else "shell"
-                detail = pane["restore"].get("sessionId", "")[:8]
+                restore = pane["restore"]
+                kind = restore.get("application", labels.get(restore["type"], "shell"))
+                if restore["type"] == "warning-shell":
+                    kind = f"{kind} → warning shell"
+                detail = restore.get("sessionId", "")[:8]
                 if detail:
                     detail = f" {detail}…"
+                if restore["type"] == "hop-topic-nvim" and session.get("topic"):
+                    kind = f"Topic Neovim: {session['topic']['name']}"
                 print(f"{branch}   └─ pane {pane['index']} [{kind}]{detail} {pane['cwd']}")
     if warnings:
         print("\nWarnings:")
@@ -755,9 +1067,10 @@ def stage_restore(
     snapshot: dict[str, Any],
     final_names: dict[str, str],
     bootstrap: dict[str, str] | None,
-) -> tuple[dict[str, str], list[str], str | None]:
+) -> tuple[dict[str, str], dict[str, str], list[str], str | None]:
     temp_session_ids: list[str] = []
     temp_names: dict[str, str] = {}
+    new_session_ids: dict[str, str] = {}
     new_window_ids: dict[str, str] = {}
     new_pane_ids: dict[str, str] = {}
     bootstrap_reserved_name: str | None = None
@@ -788,6 +1101,7 @@ def stage_restore(
             temp_session_id, placeholder_window_id = created
             temp_session_ids.append(temp_session_id)
             temp_names[session["sourceId"]] = temp_name
+            new_session_ids[session["sourceId"]] = temp_session_id
             placeholder_index = max(window["index"] for window in session["windows"]) + 1000
             tmux.command(
                 "move-window",
@@ -861,7 +1175,7 @@ def stage_restore(
         verify_staged(tmux, snapshot, temp_names, new_window_ids)
         for session in snapshot["sessions"]:
             tmux.command("rename-session", "-t", temp_names[session["sourceId"]], final_names[session["sourceId"]])
-        return new_pane_ids, temp_session_ids, bootstrap_reserved_name
+        return new_pane_ids, new_session_ids, temp_session_ids, bootstrap_reserved_name
     except Exception:
         for session_id in reversed(temp_session_ids):
             tmux.command("kill-session", "-t", session_id, check=False)
@@ -897,15 +1211,45 @@ def preferred_new_target(snapshot: dict[str, Any], final_names: dict[str, str]) 
     return tmux_target(final_names[session["sourceId"]], window["index"])
 
 
-def launch_pi_panes(tmux: Tmux, snapshot: dict[str, Any], new_pane_ids: dict[str, str]) -> list[str]:
+def restore_topic_metadata(
+    tmux: Tmux,
+    snapshot: dict[str, Any],
+    new_session_ids: dict[str, str],
+) -> None:
+    for session in snapshot["sessions"]:
+        topic = session.get("topic")
+        if topic is None:
+            continue
+        target = new_session_ids[session["sourceId"]]
+        tmux.command("set-option", "-t", target, "@hop_topic", topic["name"])
+        tmux.command("set-option", "-t", target, "@hop_topic_dir", topic["directory"])
+
+
+def application_command(restore: dict[str, Any]) -> list[str] | None:
+    restore_type = restore["type"]
+    if restore_type == "pi":
+        return [str(Path("~/.local/bin/pi-resume").expanduser().resolve()), restore["sessionFile"]]
+    if restore_type == "nvim":
+        return ["nvim", "."]
+    if restore_type == "hop-topic-nvim":
+        return [str(topic_workspace_path()), "restore-editor"]
+    if restore_type == "warning-shell":
+        return [str(warning_shell_path()), restore["reason"], restore["detail"]]
+    return None
+
+
+def launch_application_panes(
+    tmux: Tmux,
+    snapshot: dict[str, Any],
+    new_pane_ids: dict[str, str],
+) -> list[str]:
     warnings: list[str] = []
-    launcher = str(Path("~/.local/bin/pi-resume").expanduser().resolve())
     for window in unique_windows(snapshot):
         for pane in window["panes"]:
-            restore = pane["restore"]
-            if restore["type"] != "pi":
+            argv = application_command(pane["restore"])
+            if argv is None:
                 continue
-            command = shlex.join(["exec", launcher, restore["sessionFile"]])
+            command = shlex.join(["exec", *argv])
             result = tmux.command(
                 "respawn-pane",
                 "-k",
@@ -916,8 +1260,23 @@ def launch_pi_panes(tmux: Tmux, snapshot: dict[str, Any], new_pane_ids: dict[str
                 command,
                 check=False,
             )
-            if result.returncode != 0:
-                warnings.append(f"{pane['sourceId']}: failed to launch Pi: {result.stderr.strip()}")
+            if result.returncode == 0:
+                continue
+            detail = result.stderr.strip() or "tmux respawn-pane failed"
+            warnings.append(f"{pane['sourceId']}: failed to launch application: {detail}")
+            warning_command = shlex.join(
+                ["exec", str(warning_shell_path()), "launch-failed", detail]
+            )
+            tmux.command(
+                "respawn-pane",
+                "-k",
+                "-c",
+                str(Path.home()),
+                "-t",
+                new_pane_ids[pane["sourceId"]],
+                warning_command,
+                check=False,
+            )
     return warnings
 
 
@@ -948,7 +1307,7 @@ def restore(tmux: Tmux, identity: ServerIdentity) -> int:
 
     print("Select a snapshot to restore:\n")
     for number, (_path, snapshot) in enumerate(candidates, 1):
-        sessions, windows, panes, _pi = snapshot_counts(snapshot)
+        sessions, windows, panes, _pi, _nvim, _topic_nvim = snapshot_counts(snapshot)
         print(
             f"  {number}. {format_saved_at(snapshot['savedAt'])} — {age(snapshot['savedAt'])} — "
             f"{sessions} sessions, {windows} windows, {panes} panes"
@@ -969,7 +1328,7 @@ def restore(tmux: Tmux, identity: ServerIdentity) -> int:
         raise StateError("tmux server generation changed before restore preview")
     topology = current_topology(tmux)
     prepared, final_names, bootstrap, warnings = prepare_restore(selected, tmux, topology)
-    sessions, windows, panes, pi_panes = snapshot_counts(prepared)
+    sessions, windows, panes, pi_panes, nvim_panes, topic_nvim_panes = snapshot_counts(prepared)
     print(f"\nSnapshot: {format_saved_at(prepared['savedAt'])} ({age(prepared['savedAt'])})")
     print("\nRestore plan")
     print_restore_tree(prepared, final_names, warnings)
@@ -979,7 +1338,10 @@ def restore(tmux: Tmux, identity: ServerIdentity) -> int:
         print(f"  session {bootstrap['name']} is a disposable bootstrap and will be removed after restore")
     else:
         print("  existing state is meaningful and will be preserved")
-    print(f"\nSummary: {sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi sessions")
+    print(
+        f"\nSummary: {sessions} sessions, {windows} windows, {panes} panes, "
+        f"{pi_panes} Pi, {nvim_panes} Neovim, {topic_nvim_panes} topic Neovim"
+    )
     try:
         confirmed = input("Restore? [y/N] ").strip().lower() == "y"
     except EOFError:
@@ -993,11 +1355,12 @@ def restore(tmux: Tmux, identity: ServerIdentity) -> int:
     set_restore_marker(tmux)
     committed = False
     try:
-        new_pane_ids, _temp_session_ids, _bootstrap_name = stage_restore(
+        new_pane_ids, new_session_ids, _temp_session_ids, _bootstrap_name = stage_restore(
             tmux, prepared, final_names, bootstrap
         )
         committed = True
-        launch_warnings = launch_pi_panes(tmux, prepared, new_pane_ids)
+        restore_topic_metadata(tmux, prepared, new_session_ids)
+        launch_warnings = launch_application_panes(tmux, prepared, new_pane_ids)
         finish_restore(tmux, prepared, final_names, bootstrap)
         print(f"Restored snapshot {path.name}.")
         for warning in launch_warnings:
@@ -1016,10 +1379,11 @@ def status(tmux: Tmux, identity: ServerIdentity) -> int:
     if current_path.exists():
         try:
             current = read_snapshot(current_path)
-            sessions, windows, panes, pi_panes = snapshot_counts(current)
+            sessions, windows, panes, pi_panes, nvim_panes, topic_nvim_panes = snapshot_counts(current)
             print(
                 f"Current snapshot: {format_saved_at(current['savedAt'])} ({age(current['savedAt'])}), "
-                f"{sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi"
+                f"{sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi, "
+                f"{nvim_panes} Neovim, {topic_nvim_panes} topic Neovim"
             )
             for warning in current.get("warnings", []):
                 print(f"  warning: {warning}")
@@ -1029,10 +1393,11 @@ def status(tmux: Tmux, identity: ServerIdentity) -> int:
         print("Current snapshot: not saved yet")
     print(f"Previous generations: {len(candidates)}")
     for path, snapshot in candidates:
-        sessions, windows, panes, pi_panes = snapshot_counts(snapshot)
+        sessions, windows, panes, pi_panes, nvim_panes, topic_nvim_panes = snapshot_counts(snapshot)
         print(
             f"  {path.name}: {format_saved_at(snapshot['savedAt'])} ({age(snapshot['savedAt'])}), "
-            f"{sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi"
+            f"{sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi, "
+            f"{nvim_panes} Neovim, {topic_nvim_panes} topic Neovim"
         )
         for warning in snapshot.get("warnings", []):
             print(f"    warning: {warning}")

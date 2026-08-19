@@ -32,6 +32,8 @@ vim.opt.winwidth = 79
 -- Use the user's default shell (usually zsh)
 vim.opt.shell = "zsh"
 
+require("tmux-session-state").setup()
+
 -- keep more context when scrolling off the end of a buffer
 vim.opt.scrolloff = 3
 -- Store temporary files in a central spot

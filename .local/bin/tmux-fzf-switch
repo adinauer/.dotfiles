@@ -213,8 +213,8 @@ EOF
       function age(seconds) {
         seconds += 0
         if (seconds < 60) return "now"
-        if (seconds < 3600) return sprintf("%dm", int(seconds / 60))
-        return sprintf("%dh%02dm", int(seconds / 3600), int((seconds % 3600) / 60))
+        if (seconds < 3600) return sprintf("%dm ago", int(seconds / 60))
+        return sprintf("%dh%02dm ago", int(seconds / 3600), int((seconds % 3600) / 60))
       }
       function session_label(sid, sname, num) {
         num = sid

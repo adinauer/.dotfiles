@@ -23,6 +23,13 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "Missing required command: $1"
 }
 
+confirm() {
+  local answer
+  printf '%s [y/N] ' "$1"
+  read -r answer || return 1
+  [[ "$answer" == "y" || "$answer" == "Y" ]]
+}
+
 expand_home() {
   local value="$1"
   if [[ "$value" == "~" ]]; then
@@ -79,6 +86,8 @@ validate_topic_name() {
   [[ -n "$topic" ]] || fail "Topic name cannot be empty"
   [[ "$topic" != /* ]] || fail "Topic must be relative to the features directory"
   [[ "$topic" != "." ]] || fail "Topic must name a subdirectory"
+  [[ "$topic" != *$'\n'* && "$topic" != *$'\r'* && "$topic" != *"$SEP"* ]] \
+    || fail "Topic contains control characters"
 
   local component
   IFS='/' read -r -a components <<< "$topic"
@@ -168,36 +177,53 @@ expected_session_name() {
   printf '%s' "${1//[.:]/_}"
 }
 
+find_topic_owner() {
+  local topic="$1"
+  local topic_dir="$2"
+  local exclude_session="${3:-}"
+  local -a matches=()
+  local rows session_id stored_topic stored_dir
+  rows="$("$TMUX_BIN" list-sessions -F "#{session_id}${SEP}#{@hop_topic}${SEP}#{@hop_topic_dir}")"
+  while IFS="$SEP" read -r session_id stored_topic stored_dir; do
+    [[ -n "$session_id" && "$session_id" != "$exclude_session" ]] || continue
+    if [[ -z "$stored_topic" && -z "$stored_dir" ]]; then
+      continue
+    fi
+    if [[ -z "$stored_topic" || -z "$stored_dir" ]]; then
+      fail "Tmux session $session_id has incomplete Hop topic metadata"
+    fi
+    if [[ "$stored_topic" == "$topic" || "$stored_dir" == "$topic_dir" ]]; then
+      [[ "$stored_topic" == "$topic" && "$stored_dir" == "$topic_dir" ]] \
+        || fail "Tmux session $session_id has inconsistent Hop topic metadata"
+      matches+=("$session_id")
+    fi
+  done <<< "$rows"
+
+  (( ${#matches[@]} <= 1 )) || fail "Multiple tmux sessions are bound to $topic_dir"
+  (( ${#matches[@]} == 0 )) || printf '%s' "${matches[0]}"
+}
+
 find_topic_session() {
   local topic="$1"
   local topic_dir="$2"
-  local expected_name
-  expected_name="$(expected_session_name "$topic")"
-
-  local -a metadata_matches=()
-  local fallback_id=""
-  local session_id session_name stored_dir
-  while IFS="$SEP" read -r session_id session_name stored_dir; do
-    [[ -n "$session_id" ]] || continue
-    if [[ "$stored_dir" == "$topic_dir" ]]; then
-      metadata_matches+=("$session_id")
-      continue
-    fi
-    if [[ "$session_name" == "$expected_name" ]]; then
-      if [[ -n "$stored_dir" ]]; then
-        fail "Tmux session '$session_name' is already bound to $stored_dir"
-      fi
-      fallback_id="$session_id"
-    fi
-  done < <("$TMUX_BIN" list-sessions -F "#{session_id}${SEP}#{session_name}${SEP}#{@hop_topic_dir}")
-
-  if (( ${#metadata_matches[@]} > 1 )); then
-    fail "Multiple tmux sessions are bound to $topic_dir"
-  fi
-  if (( ${#metadata_matches[@]} == 1 )); then
-    printf '%s' "${metadata_matches[0]}"
+  local owner expected_name fallback_id=""
+  owner="$(find_topic_owner "$topic" "$topic_dir")" || return 1
+  if [[ -n "$owner" ]]; then
+    printf '%s' "$owner"
     return 0
   fi
+
+  expected_name="$(expected_session_name "$topic")"
+  local rows session_id session_name stored_topic stored_dir
+  rows="$("$TMUX_BIN" list-sessions -F "#{session_id}${SEP}#{session_name}${SEP}#{@hop_topic}${SEP}#{@hop_topic_dir}")"
+  while IFS="$SEP" read -r session_id session_name stored_topic stored_dir; do
+    [[ "$session_name" == "$expected_name" ]] || continue
+    if [[ -n "$stored_topic" || -n "$stored_dir" ]]; then
+      fail "Tmux session '$session_name' is already bound to ${stored_dir:-another topic}"
+    fi
+    fallback_id="$session_id"
+  done <<< "$rows"
+
   if [[ -n "$fallback_id" ]]; then
     set_topic_metadata "$fallback_id" "$topic" "$topic_dir" >/dev/null
     printf '%s' "$fallback_id"
@@ -218,9 +244,15 @@ runtime_dir() {
 
 socket_for_session() {
   local session_id="$1"
-  local server_pid
+  local server_pid nonce
   server_pid="$("$TMUX_BIN" display-message -p '#{pid}')"
-  printf '%s/tmux-%s-session-%s.sock' "$(runtime_dir)" "$server_pid" "${session_id#\$}"
+  nonce="$(python3 - <<'PY'
+import secrets
+print(secrets.token_hex(8))
+PY
+)"
+  printf '%s/tmux-%s-session-%s-%s.sock' \
+    "$(runtime_dir)" "$server_pid" "${session_id#\$}" "$nonce"
 }
 
 shell_command() {
@@ -234,14 +266,29 @@ editor_command() {
   shell_command env "TMUX_TOPIC_NVIM_BIN=$NVIM_BIN" "$SELF" editor "$socket"
 }
 
+next_notes_window_name() {
+  local session_id="$1"
+  local -a used=()
+  mapfile -t used < <("$TMUX_BIN" list-windows -t "$session_id" -F '#{window_name}')
+  local candidate="notes" number=2 existing
+  while true; do
+    for existing in "${used[@]}"; do
+      [[ "$existing" != "$candidate" ]] || { candidate="notes-$number"; ((number += 1)); continue 2; }
+    done
+    printf '%s' "$candidate"
+    return 0
+  done
+}
+
 create_notes_window() {
   local session_id="$1"
   local topic_dir="$2"
   local socket="$3"
-  local command created window_id pane_id
+  local command created window_id pane_id window_name
   command="$(editor_command "$socket")"
+  window_name="$(next_notes_window_name "$session_id")"
   created=$("$TMUX_BIN" new-window -d -P -F "#{window_id}${SEP}#{pane_id}" \
-    -t "$session_id:" -n notes -c "$topic_dir" "$command")
+    -t "$session_id:" -n "$window_name" -c "$topic_dir" "$command")
   IFS="$SEP" read -r window_id pane_id <<< "$created"
   [[ -n "$window_id" && -n "$pane_id" ]] || fail "Tmux did not return notes window IDs"
   set_notes_metadata "$session_id" "$socket" "$window_id" "$pane_id" >/dev/null
@@ -301,7 +348,7 @@ open_workspace() {
   local topic_dir session_id
   topic_dir="$(resolve_topic_dir "$topic")"
   [[ -d "$topic_dir" ]] || fail "Topic directory not found: $topic_dir"
-  session_id="$(find_topic_session "$topic" "$topic_dir")"
+  session_id="$(find_topic_session "$topic" "$topic_dir")" || return 1
   if [[ -z "$session_id" ]]; then
     session_id="$(create_workspace "$topic" "$topic_dir")"
   fi
@@ -331,11 +378,29 @@ start_replacement_editor() {
   wait_for_nvim "$socket" || fail "Neovim did not start within five seconds"
 }
 
+select_and_bind_topic() {
+  local session_id="$1"
+  local topic topic_dir owner
+  while true; do
+    topic="$(select_topic)" || return 1
+    topic_dir="$(resolve_topic_dir "$topic")"
+    [[ -d "$topic_dir" ]] || fail "Topic directory not found: $topic_dir"
+    owner="$(find_topic_owner "$topic" "$topic_dir" "$session_id")" || return 1
+    if [[ -n "$owner" ]]; then
+      printf 'Topic %s is already assigned to tmux session %s. Select another topic.\n' "$topic" "$owner" >&2
+      continue
+    fi
+    set_topic_metadata "$session_id" "$topic" "$topic_dir" >/dev/null
+    printf '%s%s%s' "$topic" "$SEP" "$topic_dir"
+    return 0
+  done
+}
+
 open_popup() {
   require_cmd "$TMUX_BIN"
   require_cmd "$NVIM_BIN"
 
-  local session_id topic topic_dir socket
+  local session_id topic topic_dir socket selected
   if [[ -n "${TMUX_PANE:-}" ]]; then
     session_id="$("$TMUX_BIN" display-message -p -t "$TMUX_PANE" '#{session_id}')"
   else
@@ -343,13 +408,24 @@ open_popup() {
   fi
   topic="$(tmux_option "$session_id" @hop_topic)"
   topic_dir="$(tmux_option "$session_id" @hop_topic_dir)"
-  [[ -n "$topic" && -n "$topic_dir" ]] || fail "This tmux session is not linked to a Hop topic"
-  [[ -d "$topic_dir" ]] || fail "Topic directory not found: $topic_dir"
 
-  socket="$(tmux_option "$session_id" @hop_nvim_server)"
-  [[ -n "$socket" ]] || socket="$(socket_for_session "$session_id")"
-  if ! nvim_responds "$socket"; then
+  if [[ -z "$topic" && -z "$topic_dir" ]]; then
+    confirm "No topic has been selected for this tmux session yet. Do you want to select one now?" || exit 0
+    selected="$(select_and_bind_topic "$session_id")" || exit 0
+    IFS="$SEP" read -r topic topic_dir <<< "$selected"
+    socket="$(socket_for_session "$session_id")"
     start_replacement_editor "$session_id" "$topic_dir" "$socket"
+  else
+    [[ -n "$topic" && -n "$topic_dir" ]] || fail "This tmux session has incomplete Hop topic metadata"
+    [[ "$(resolve_topic_dir "$topic")" == "$topic_dir" ]] \
+      || fail "This tmux session has inconsistent Hop topic metadata"
+    [[ -d "$topic_dir" ]] || fail "Topic directory not found: $topic_dir"
+    socket="$(tmux_option "$session_id" @hop_nvim_server)"
+    if [[ -z "$socket" ]] || ! nvim_responds "$socket"; then
+      confirm $'The topic editor is not running.\nDo you want to start it in a new tmux window?' || exit 0
+      socket="$(socket_for_session "$session_id")"
+      start_replacement_editor "$session_id" "$topic_dir" "$socket"
+    fi
   fi
   exec "$NVIM_BIN" --server "$socket" --remote-ui
 }
@@ -367,6 +443,28 @@ run_editor() {
   exec "${SHELL:-/bin/zsh}" -l
 }
 
+restore_editor() {
+  require_cmd "$TMUX_BIN"
+  require_cmd "$NVIM_BIN"
+  [[ -n "${TMUX_PANE:-}" ]] || fail "restore-editor must run inside a tmux pane"
+
+  local session_id window_id pane_id topic topic_dir expected_dir socket
+  pane_id="$("$TMUX_BIN" display-message -p -t "$TMUX_PANE" '#{pane_id}')"
+  window_id="$("$TMUX_BIN" display-message -p -t "$TMUX_PANE" '#{window_id}')"
+  session_id="$("$TMUX_BIN" display-message -p -t "$TMUX_PANE" '#{session_id}')"
+  [[ "$pane_id" == "$TMUX_PANE" ]] || fail "restore-editor pane identity does not match"
+  topic="$(tmux_option "$session_id" @hop_topic)"
+  topic_dir="$(tmux_option "$session_id" @hop_topic_dir)"
+  [[ -n "$topic" && -n "$topic_dir" ]] || fail "Restored session has incomplete Hop topic metadata"
+  expected_dir="$(resolve_topic_dir "$topic")"
+  [[ "$topic_dir" == "$expected_dir" ]] || fail "Restored session has inconsistent Hop topic metadata"
+  [[ -d "$topic_dir" ]] || fail "Topic directory not found: $topic_dir"
+
+  socket="$(socket_for_session "$session_id")"
+  set_notes_metadata "$session_id" "$socket" "$window_id" "$pane_id" >/dev/null
+  run_editor "$socket"
+}
+
 load_config
 [[ -n "${HOP_FEATURES_DIR:-}" ]] && FEATURES_DIR="$HOP_FEATURES_DIR"
 FEATURES_DIR="$(expand_home "$FEATURES_DIR")"
@@ -374,16 +472,25 @@ FEATURES_DIR="$(expand_home "$FEATURES_DIR")"
 case "${1:-}" in
   open)
     shift
+    [[ $# -le 1 ]] || fail "Usage: tmux-topic-workspace open [topic]"
     open_workspace "${1:-}"
     ;;
   popup)
+    shift
+    [[ $# -eq 0 ]] || fail "Usage: tmux-topic-workspace popup"
     open_popup
     ;;
   editor)
     shift
-    run_editor "${1:-}"
+    [[ $# -eq 1 ]] || fail "Usage: tmux-topic-workspace editor <socket>"
+    run_editor "$1"
+    ;;
+  restore-editor)
+    shift
+    [[ $# -eq 0 ]] || fail "Usage: tmux-topic-workspace restore-editor"
+    restore_editor
     ;;
   *)
-    fail "Usage: tmux-topic-workspace {open [topic]|popup}"
+    fail "Usage: tmux-topic-workspace {open [topic]|popup|restore-editor}"
     ;;
 esac

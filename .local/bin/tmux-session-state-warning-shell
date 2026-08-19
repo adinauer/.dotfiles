@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+
+MESSAGES = {
+    "missing-cwd": "Application was not restored: directory does not exist: {detail}",
+    "missing-topic-directory": "Topic editor was not restored: directory does not exist: {detail}",
+    "missing-nvim": "Neovim was not restored: nvim is unavailable",
+    "missing-topic-workspace": "Topic editor was not restored: tmux-topic-workspace is unavailable",
+    "topic-conflict": "Topic editor was not restored: topic is already assigned: {detail}",
+    "launch-failed": "Application was not restored: launch failed: {detail}",
+}
+
+
+def main() -> int:
+    if len(sys.argv) != 3 or sys.argv[1] not in MESSAGES:
+        print("Usage: tmux-session-state-warning-shell <reason> <detail>", file=sys.stderr)
+        return 2
+    print(MESSAGES[sys.argv[1]].format(detail=sys.argv[2]), file=sys.stderr, flush=True)
+    result = subprocess.run(
+        ["tmux", "show-options", "-gv", "default-shell"],
+        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    shell = result.stdout.strip()
+    if result.returncode != 0 or not os.path.isabs(shell) or not os.access(shell, os.X_OK):
+        print("Cannot start tmux default shell", file=sys.stderr)
+        return 1
+    os.execv(shell, [shell, "-l"])
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
