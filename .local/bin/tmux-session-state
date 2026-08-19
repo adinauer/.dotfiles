@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -30,6 +31,8 @@ SCHEMA_VERSION = 2
 SAVE_INTERVAL_SECONDS = 30
 RETENTION_COUNT = 20
 RESTORE_MARKER = "@tmux_session_state_restore_pid"
+WINDOW_USAGE_OPTION = "@tmux_window_usage_id"
+WINDOW_USAGE_ID_PATTERN = re.compile(r"uw_[0-9a-f]{32}")
 FIELD_SEPARATOR = "\x1f"
 PI_METADATA_KEYS = (
     "@ai_session_id",
@@ -136,6 +139,12 @@ class Tmux:
 
     def session_option(self, session_id: str, key: str) -> str | None:
         result = self.command("show-options", "-qv", "-t", session_id, key, check=False)
+        if result.returncode != 0:
+            return None
+        return result.stdout.rstrip("\n")
+
+    def window_option(self, window_id: str, key: str) -> str | None:
+        result = self.command("show-options", "-wqv", "-t", window_id, key, check=False)
         if result.returncode != 0:
             return None
         return result.stdout.rstrip("\n")
@@ -495,6 +504,12 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
                 "activePaneId": None,
                 "panes": [],
             }
+            usage_id = tmux.window_option(window_id, WINDOW_USAGE_OPTION)
+            if usage_id:
+                if WINDOW_USAGE_ID_PATTERN.fullmatch(usage_id):
+                    window["usageId"] = usage_id
+                else:
+                    warnings.append(f"{window_id}: invalid window usage ID omitted")
             windows_by_id[window_id] = window
             windows.append(window)
 
@@ -554,6 +569,7 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
                 "zoomed": window["zoomed"],
                 "activePaneId": window["activePaneId"],
                 "panes": window["panes"],
+                **({"usageId": window["usageId"]} if "usageId" in window else {}),
             }
             for ref in session["windows"]
             for window in [windows_by_id[ref["windowId"]]]
@@ -706,6 +722,11 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
         for window in windows:
             require(window, dict, "window")
             window_id = require(window.get("sourceId"), str, "window ID")
+            usage_id = window.get("usageId")
+            if usage_id is not None:
+                require(usage_id, str, "window usage ID")
+                if not WINDOW_USAGE_ID_PATTERN.fullmatch(usage_id):
+                    raise StateError(f"{label}: invalid window usage ID for {window_id}")
             index = require(window.get("index"), int, "window index")
             if index in window_indices:
                 raise StateError(f"{label}: duplicate window index {index} in {name}")
@@ -1141,6 +1162,15 @@ def stage_restore(
                     raise StateError("tmux did not return staged window IDs")
                 new_window_id, first_pane_id = created_window
                 new_window_ids[source_window_id] = new_window_id
+                if window.get("usageId"):
+                    tmux.command(
+                        "set-option",
+                        "-w",
+                        "-t",
+                        new_window_id,
+                        WINDOW_USAGE_OPTION,
+                        window["usageId"],
+                    )
                 new_pane_ids[panes[0]["sourceId"]] = first_pane_id
                 for pane in panes[1:]:
                     pane_id = tmux.command(
@@ -1447,7 +1477,7 @@ def daemon(tmux: Tmux, identity: ServerIdentity) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tmux-session-state")
-    parser.add_argument("command", choices=("save", "status", "daemon", "restore"))
+    parser.add_argument("command", choices=("save", "status", "generation", "daemon", "restore"))
     return parser
 
 
@@ -1461,6 +1491,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "status":
             return status(tmux, identity)
+        if args.command == "generation":
+            print(identity.generation)
+            return 0
         if args.command == "daemon":
             return daemon(tmux, identity)
         return restore(tmux, identity)

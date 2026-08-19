@@ -19,16 +19,30 @@ ensure_favorites_file() {
   touch "$_favorites_file"
 }
 
-is_favorite() {
-  [ -f "$_favorites_file" ] && grep -Fxq "$1" "$_favorites_file"
+window_usage_id() {
+  tmux show-options -wqv -t "$1" @tmux_window_usage_id 2>/dev/null || true
 }
 
-cleanup_favorites() {
-  [ -f "$_favorites_file" ] || return 0
-  local tmp
+is_favorite() {
+  local usage_id
+  usage_id=$(window_usage_id "$1")
+  [ -n "$usage_id" ] && [ -f "$_favorites_file" ] && grep -Fxq "$usage_id" "$_favorites_file"
+}
+
+migrate_favorites() {
+  ensure_favorites_file
+  local tmp value usage_id
   tmp=$(mktemp)
-  tmux list-windows -a -F '#{window_id}' | grep -Fx -f - "$_favorites_file" > "$tmp" || true
-  mv "$tmp" "$_favorites_file"
+  while IFS= read -r value; do
+    if [[ "$value" =~ ^uw_[0-9a-f]{32}$ ]]; then
+      printf '%s\n' "$value" >> "$tmp"
+    elif [[ "$value" == @* ]]; then
+      usage_id=$(window_usage_id "$value")
+      [ -n "$usage_id" ] && printf '%s\n' "$usage_id" >> "$tmp"
+    fi
+  done < "$_favorites_file"
+  sort -u "$tmp" > "$_favorites_file"
+  rm -f "$tmp"
 }
 
 # --- Subcommands called by fzf bindings ---
@@ -49,12 +63,15 @@ if [ "${1:-}" = "--toggle-favorite" ]; then
       sname="${rest%%:*}"
       idx="${rest##*:}"
       wid=$(tmux display-message -t "$sname:$idx" -p '#{window_id}')
-      ensure_favorites_file
+      "$_window_usage_bin" reconcile >/dev/null
+      migrate_favorites
+      usage_id=$(window_usage_id "$wid")
+      [ -n "$usage_id" ] || exit 1
       tmp=$(mktemp)
       if is_favorite "$wid"; then
-        grep -Fxv "$wid" "$_favorites_file" > "$tmp" || true
+        grep -Fxv "$usage_id" "$_favorites_file" > "$tmp" || true
       else
-        { cat "$_favorites_file"; printf '%s\n' "$wid"; } | sort -u > "$tmp"
+        { cat "$_favorites_file"; printf '%s\n' "$usage_id"; } | sort -u > "$tmp"
       fi
       mv "$tmp" "$_favorites_file"
       ;;
@@ -80,14 +97,15 @@ fi
 
 # Output the session/window list
 if [ "${1:-}" = "--list" ]; then
-  cleanup_favorites
+  "$_window_usage_bin" reconcile >/dev/null
+  migrate_favorites
   collapsed=false
   [ -f "$_collapsed_flag" ] && collapsed=true
   current_window=$(tmux display-message -p '#{window_id}')
   # Use TAB as field separator — window/session names can legitimately contain '|'
   SEP=$'\t'
   _live_windows_file=$(mktemp)
-  tmux list-windows -a -F "#{window_id}${SEP}#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}" > "$_live_windows_file"
+  tmux list-windows -a -F "#{window_id}${SEP}#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{@tmux_window_usage_id}" > "$_live_windows_file"
   trap 'rm -f "$_live_windows_file"' EXIT
 
   format_duration() {
@@ -105,7 +123,7 @@ if [ "${1:-}" = "--list" ]; then
     metadata=$(awk -F "$SEP" -v wid="$wid" '$1 == wid {print; exit}' "$_live_windows_file")
     [ -n "$metadata" ] || return 1
 
-    IFS="$SEP" read -r actual_wid sid sname idx name path <<EOF
+    IFS="$SEP" read -r actual_wid sid sname idx name path usage_id <<EOF
 $metadata
 EOF
     [ "$actual_wid" = "$wid" ] || return 1
@@ -245,7 +263,7 @@ EOF
           return
         }
         marker = (wid == current_window) ? "▸ " : "  "
-        favorite_marker = (wid in favorite) ? "★ " : "  "
+        favorite_marker = (usage_id[wid] in favorite) ? "★ " : "  "
         usage_label = usage == "" ? "" : color("35", usage ~ /^[0-9]+$/ ? duration(usage) : usage) "  "
         label = session_label(session_id[wid], session_name[wid])
         path = short_path(pane_current_path[wid])
@@ -282,6 +300,7 @@ EOF
         window_index[wid] = $4
         window_name[wid] = $5
         pane_current_path[wid] = $6
+        usage_id[wid] = $7
       }
       END {
         print_header("recently finished", "recently finished")
@@ -293,7 +312,7 @@ EOF
         print_header("favorites", "favorites")
         for (i = 1; i <= live_count; i++) {
           wid = live_order[i]
-          if (wid in favorite) print_window(wid, "", 0)
+          if (usage_id[wid] in favorite) print_window(wid, "", 0)
         }
 
         print_header("today · last 12h", "today · last 12h")

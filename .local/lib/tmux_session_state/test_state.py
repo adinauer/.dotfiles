@@ -21,6 +21,7 @@ restore_topic_metadata = STATE["restore_topic_metadata"]
 launch_application_panes = STATE["launch_application_panes"]
 validate_snapshot = STATE["validate_snapshot"]
 StateError = STATE["StateError"]
+WINDOW_USAGE_OPTION = STATE["WINDOW_USAGE_OPTION"]
 
 
 class TmuxSessionStateTest(unittest.TestCase):
@@ -96,6 +97,40 @@ else:
 
     def pane_restore(self, snapshot: dict) -> dict:
         return snapshot["sessions"][0]["windows"][0]["panes"][0]["restore"]
+
+    def test_captures_and_restores_window_usage_identity(self) -> None:
+        usage_id = f"uw_{uuid.uuid4().hex}"
+        _pane_id, _pane_pid, window_id = self.pane_identity()
+        self.tmux_cli("set-option", "-w", "-t", window_id, WINDOW_USAGE_OPTION, usage_id)
+
+        snapshot = capture_snapshot(self.tmux, self.identity)
+        window = snapshot["sessions"][0]["windows"][0]
+        self.assertEqual(window["usageId"], usage_id)
+        validate_snapshot(snapshot)
+
+        prepared, names, bootstrap, warnings = prepare_restore(
+            snapshot, self.tmux, current_topology(self.tmux)
+        )
+        self.assertEqual(warnings, [])
+        _pane_ids, session_ids, _temporary, _bootstrap_name = stage_restore(
+            self.tmux, prepared, names, bootstrap
+        )
+        restored_session = session_ids[snapshot["sessions"][0]["sourceId"]]
+        restored_usage_id = self.tmux.command(
+            "show-options",
+            "-wqv",
+            "-t",
+            f"{restored_session}:{window['index']}",
+            WINDOW_USAGE_OPTION,
+        ).stdout.strip()
+        self.assertEqual(restored_usage_id, usage_id)
+
+    def test_snapshot_rejects_invalid_window_usage_identity(self) -> None:
+        snapshot = capture_snapshot(self.tmux, self.identity)
+        snapshot["sessions"][0]["windows"][0]["usageId"] = "not-an-id"
+
+        with self.assertRaisesRegex(StateError, "invalid window usage ID"):
+            validate_snapshot(snapshot)
 
     def test_captures_valid_generic_neovim(self) -> None:
         pane_id, pane_pid, _window_id = self.pane_identity()

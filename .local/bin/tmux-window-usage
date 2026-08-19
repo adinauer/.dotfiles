@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Track tmux window usage with a sleep-aware heartbeat.
+# Track tmux window usage against logical identities that survive restore.
 
 set -euo pipefail
 
@@ -9,6 +9,9 @@ STATE_DIR="${TMUX_WINDOW_USAGE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/
 DB="$STATE_DIR/usage.sqlite"
 PID_FILE="$STATE_DIR/daemon.pid"
 LAST_TICK_FILE="$STATE_DIR/last_tick"
+SESSION_STATE_BIN="${TMUX_SESSION_STATE_BIN:-$HOME/.local/bin/tmux-session-state}"
+WINDOW_USAGE_OPTION="@tmux_window_usage_id"
+RESTORE_MARKER="@tmux_session_state_restore_pid"
 HEARTBEAT_INTERVAL="${TMUX_WINDOW_USAGE_INTERVAL:-30}"
 SLEEP_GAP_CUTOFF="${TMUX_WINDOW_USAGE_SLEEP_CUTOFF:-90}"
 BUCKET_SECONDS="${TMUX_WINDOW_USAGE_BUCKET_SECONDS:-900}"
@@ -29,64 +32,267 @@ q() {
   printf "'%s'" "$(sql_escape "$1")"
 }
 
-init_db() {
-  command -v sqlite3 >/dev/null 2>&1 || {
-    echo "sqlite3 is required" >&2
-    exit 1
-  }
+current_server_pid() {
+  tmux display-message -p '#{pid}'
+}
 
-  sqlite <<'SQL'
-CREATE TABLE IF NOT EXISTS usage_buckets (
-  server_key TEXT NOT NULL,
-  window_id TEXT NOT NULL,
+current_server_generation() {
+  if [ -n "${TMUX_WINDOW_USAGE_SERVER_GENERATION:-}" ]; then
+    printf '%s\n' "$TMUX_WINDOW_USAGE_SERVER_GENERATION"
+    return
+  fi
+  "$SESSION_STATE_BIN" generation
+}
+
+valid_usage_id() {
+  [[ "$1" =~ ^uw_[0-9a-f]{32}$ ]]
+}
+
+new_usage_id() {
+  printf 'uw_'
+  od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
+  printf '\n'
+}
+
+restore_in_progress() {
+  local restore_pid
+  restore_pid=$(tmux show-options -gqv "$RESTORE_MARKER" 2>/dev/null || true)
+  [[ "$restore_pid" =~ ^[0-9]+$ ]] && kill -0 "$restore_pid" 2>/dev/null
+}
+
+create_schema() {
+  local target="$1"
+  sqlite3 "$target" <<'SQL'
+PRAGMA foreign_keys = ON;
+CREATE TABLE logical_windows (
+  logical_window_id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE window_locations (
+  server_generation TEXT NOT NULL,
+  tmux_window_id TEXT NOT NULL,
+  logical_window_id TEXT NOT NULL REFERENCES logical_windows(logical_window_id),
+  first_seen INTEGER NOT NULL,
+  last_seen INTEGER NOT NULL,
+  alive INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (server_generation, tmux_window_id)
+);
+
+CREATE INDEX idx_window_locations_logical
+  ON window_locations (logical_window_id, alive);
+
+CREATE TABLE usage_buckets (
+  logical_window_id TEXT NOT NULL REFERENCES logical_windows(logical_window_id),
   bucket_start INTEGER NOT NULL,
-  session_id TEXT NOT NULL,
   session_name TEXT NOT NULL,
   window_index TEXT NOT NULL,
   window_name TEXT NOT NULL,
   pane_current_path TEXT NOT NULL,
   seconds INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL,
-  alive INTEGER NOT NULL DEFAULT 1,
-  PRIMARY KEY (server_key, window_id, bucket_start)
+  PRIMARY KEY (logical_window_id, bucket_start)
 );
 
-CREATE INDEX IF NOT EXISTS idx_usage_buckets_lookup
-  ON usage_buckets (server_key, bucket_start, window_id);
+CREATE INDEX idx_usage_buckets_lookup
+  ON usage_buckets (bucket_start, logical_window_id);
 SQL
+}
 
-  if ! sqlite "SELECT 1 FROM pragma_table_info('usage_buckets') WHERE name = 'alive';" | grep -q 1; then
-    sqlite "ALTER TABLE usage_buckets ADD COLUMN alive INTEGER NOT NULL DEFAULT 1;"
+is_legacy_db() {
+  [ -f "$DB" ] || return 1
+  sqlite "SELECT 1 FROM pragma_table_info('usage_buckets') WHERE name = 'server_key';" 2>/dev/null \
+    | grep -qx 1
+}
+
+migrate_legacy_db() {
+  local current_pid generation timestamp backup temporary old_seconds new_seconds old_buckets new_buckets
+
+  if [ -f "$PID_FILE" ]; then
+    local daemon_pid
+    daemon_pid=$(cat "$PID_FILE" 2>/dev/null || true)
+    if [ -n "$daemon_pid" ] && [ "$daemon_pid" != "$$" ] && kill -0 "$daemon_pid" 2>/dev/null; then
+      echo "stop tmux-window-usage daemon $daemon_pid before migrating" >&2
+      return 1
+    fi
   fi
-  sqlite "DROP TABLE IF EXISTS live_windows;"
+
+  [ "$(sqlite "PRAGMA integrity_check;")" = "ok" ] || {
+    echo "legacy usage database failed integrity check" >&2
+    return 1
+  }
+  sqlite "PRAGMA wal_checkpoint(FULL); PRAGMA journal_mode=DELETE;" >/dev/null
+
+  current_pid=$(current_server_pid)
+  generation=$(current_server_generation)
+  timestamp=$(date -u +%Y-%m-%dT%H%M%SZ)
+  backup="$STATE_DIR/usage.sqlite.v1-backup-$timestamp"
+  temporary="$STATE_DIR/usage.sqlite.new.$$"
+  while [ -e "$backup" ]; do
+    backup="$STATE_DIR/usage.sqlite.v1-backup-$timestamp-$RANDOM"
+  done
+
+  mv "$DB" "$backup"
+  rm -f "$DB-wal" "$DB-shm" "$temporary"
+  if ! create_schema "$temporary"; then
+    cp "$backup" "$DB"
+    echo "could not create new usage database; restored legacy database" >&2
+    return 1
+  fi
+
+  if ! sqlite3 "$temporary" <<SQL
+PRAGMA foreign_keys = ON;
+ATTACH DATABASE $(q "$backup") AS legacy;
+
+CREATE TABLE import_mapping (
+  server_key TEXT NOT NULL,
+  window_id TEXT NOT NULL,
+  logical_window_id TEXT NOT NULL UNIQUE,
+  PRIMARY KEY (server_key, window_id)
+);
+
+INSERT INTO import_mapping (server_key, window_id, logical_window_id)
+SELECT server_key, window_id, 'uw_' || lower(hex(randomblob(16)))
+  FROM legacy.usage_buckets
+ GROUP BY server_key, window_id;
+
+INSERT INTO logical_windows (logical_window_id, created_at)
+SELECT mapping.logical_window_id, MIN(usage.bucket_start)
+  FROM import_mapping AS mapping
+  JOIN legacy.usage_buckets AS usage
+    ON usage.server_key = mapping.server_key
+   AND usage.window_id = mapping.window_id
+ GROUP BY mapping.logical_window_id;
+
+INSERT INTO window_locations (
+  server_generation, tmux_window_id, logical_window_id,
+  first_seen, last_seen, alive
+)
+SELECT CASE
+         WHEN mapping.server_key = $(q "$current_pid") THEN $(q "$generation")
+         ELSE 'legacy-pid:' || mapping.server_key
+       END,
+       mapping.window_id,
+       mapping.logical_window_id,
+       MIN(usage.bucket_start),
+       MAX(usage.updated_at),
+       CASE
+         WHEN mapping.server_key = $(q "$current_pid") THEN MAX(usage.alive)
+         ELSE 0
+       END
+  FROM import_mapping AS mapping
+  JOIN legacy.usage_buckets AS usage
+    ON usage.server_key = mapping.server_key
+   AND usage.window_id = mapping.window_id
+ GROUP BY mapping.server_key, mapping.window_id, mapping.logical_window_id;
+
+INSERT INTO usage_buckets (
+  logical_window_id, bucket_start, session_name, window_index,
+  window_name, pane_current_path, seconds, updated_at
+)
+SELECT mapping.logical_window_id,
+       usage.bucket_start,
+       usage.session_name,
+       usage.window_index,
+       usage.window_name,
+       usage.pane_current_path,
+       usage.seconds,
+       usage.updated_at
+  FROM legacy.usage_buckets AS usage
+  JOIN import_mapping AS mapping
+    ON mapping.server_key = usage.server_key
+   AND mapping.window_id = usage.window_id;
+
+DROP TABLE import_mapping;
+DETACH DATABASE legacy;
+SQL
+  then
+    rm -f "$temporary"
+    cp "$backup" "$DB"
+    echo "usage database migration failed; restored legacy database" >&2
+    return 1
+  fi
+
+  old_seconds=$(sqlite3 "$backup" "SELECT COALESCE(SUM(seconds), 0) FROM usage_buckets;")
+  new_seconds=$(sqlite3 "$temporary" "SELECT COALESCE(SUM(seconds), 0) FROM usage_buckets;")
+  old_buckets=$(sqlite3 "$backup" "SELECT COUNT(*) FROM usage_buckets;")
+  new_buckets=$(sqlite3 "$temporary" "SELECT COUNT(*) FROM usage_buckets;")
+  if [ "$old_seconds" != "$new_seconds" ] \
+    || [ "$old_buckets" != "$new_buckets" ] \
+    || [ "$(sqlite3 "$temporary" "PRAGMA integrity_check;")" != "ok" ] \
+    || [ "$(sqlite3 "$temporary" "PRAGMA foreign_key_check;")" != "" ]; then
+    rm -f "$temporary"
+    cp "$backup" "$DB"
+    echo "usage database migration verification failed; restored legacy database" >&2
+    return 1
+  fi
+
+  mv "$temporary" "$DB"
+  echo "Migrated usage database; backup: $backup" >&2
 }
 
-server_key() {
-  tmux display-message -p '#{pid}' 2>/dev/null || printf 'unknown'
+init_db() {
+  command -v sqlite3 >/dev/null 2>&1 || {
+    echo "sqlite3 is required" >&2
+    exit 1
+  }
+
+  if is_legacy_db; then
+    migrate_legacy_db
+  elif [ ! -f "$DB" ]; then
+    create_schema "$DB"
+  fi
 }
 
-is_screen_locked() {
-  ioreg -n Root -d1 2>/dev/null | grep -Eq '(CGSSessionScreenIsLocked|IOConsoleLocked).*Yes'
-}
+reconcile_windows() {
+  init_db
+  restore_in_progress && return 0
 
-refresh_window_liveness() {
-  local server live_ids in_list sql wid
-  server=$(server_key)
-  live_ids=$(tmux list-windows -a -F '#{window_id}' 2>/dev/null || true)
-  [ -n "$live_ids" ] || return 0
-
+  local generation now sep windows sql in_list wid usage_id existing
+  generation=$(current_server_generation)
+  now=$(date +%s)
+  sep=$'\t'
+  windows=$(tmux list-windows -a -F "#{window_id}${sep}#{@tmux_window_usage_id}" 2>/dev/null \
+    | awk -F "$sep" '!seen[$1]++')
+  sql="BEGIN;"
   in_list=""
-  while IFS= read -r wid; do
-    [ -n "$wid" ] || continue
+
+  while IFS="$sep" read -r wid usage_id; do
+    [ -n "${wid:-}" ] || continue
+    existing=$(sqlite "SELECT logical_window_id FROM window_locations WHERE server_generation = $(q "$generation") AND tmux_window_id = $(q "$wid");")
+
+    if [ -z "${usage_id:-}" ]; then
+      if [ -n "$existing" ]; then
+        usage_id="$existing"
+      else
+        usage_id=$(new_usage_id)
+      fi
+      tmux set-option -w -t "$wid" "$WINDOW_USAGE_OPTION" "$usage_id"
+    elif ! valid_usage_id "$usage_id"; then
+      echo "$wid has invalid $WINDOW_USAGE_OPTION: $usage_id" >&2
+      continue
+    elif [ -n "$existing" ] && [ "$existing" != "$usage_id" ]; then
+      echo "$wid maps to $existing but has $WINDOW_USAGE_OPTION=$usage_id" >&2
+      continue
+    fi
+
+    sql+="INSERT OR IGNORE INTO logical_windows (logical_window_id, created_at) VALUES ($(q "$usage_id"), $now);"
+    sql+="INSERT INTO window_locations (server_generation, tmux_window_id, logical_window_id, first_seen, last_seen, alive) VALUES ($(q "$generation"), $(q "$wid"), $(q "$usage_id"), $now, $now, 1) ON CONFLICT(server_generation, tmux_window_id) DO UPDATE SET last_seen = excluded.last_seen, alive = 1 WHERE window_locations.logical_window_id = excluded.logical_window_id;"
+
     if [ -n "$in_list" ]; then
       in_list+=", "
     fi
     in_list+=$(q "$wid")
-  done <<< "$live_ids"
+  done <<< "$windows"
 
-  [ -n "$in_list" ] || return 0
+  if [ -n "$in_list" ]; then
+    sql+="UPDATE window_locations SET alive = 0 WHERE server_generation = $(q "$generation") AND tmux_window_id NOT IN ($in_list);"
+  else
+    sql+="UPDATE window_locations SET alive = 0 WHERE server_generation = $(q "$generation");"
+  fi
+  sql+="COMMIT;"
 
-  sql="UPDATE usage_buckets SET alive = 0 WHERE server_key = $(q "$server") AND alive = 1 AND window_id NOT IN ($in_list);"
+  restore_in_progress && return 0
   printf '%s' "$sql" | sqlite3 "$DB"
 }
 
@@ -98,16 +304,19 @@ attached_active_windows() {
     | sort -u \
     | while IFS= read -r session; do
         [ -n "$session" ] || continue
-        tmux display-message -t "$session:" -p "#{session_id}${sep}#{session_name}${sep}#{window_index}${sep}#{window_id}${sep}#{window_name}${sep}#{pane_current_path}" 2>/dev/null || true
+        tmux display-message -t "$session:" -p "#{session_name}${sep}#{window_index}${sep}#{window_id}${sep}#{window_name}${sep}#{pane_current_path}" 2>/dev/null || true
       done \
-    | awk -F "$sep" 'NF >= 4 && !seen[$4]++'
+    | awk -F "$sep" 'NF >= 3 && !seen[$3]++'
+}
+
+is_screen_locked() {
+  ioreg -n Root -d1 2>/dev/null | grep -Eq '(CGSSessionScreenIsLocked|IOConsoleLocked).*Yes'
 }
 
 tick() {
   init_db
-  refresh_window_liveness
 
-  local now last delta bucket server sep sql sid sname idx wid wname path active_windows
+  local now last delta bucket generation sep sql sname idx wid wname path usage_id active_windows
   now=$(date +%s)
   last=0
   if [ -f "$LAST_TICK_FILE" ]; then
@@ -115,65 +324,65 @@ tick() {
   fi
   printf '%s\n' "$now" > "$LAST_TICK_FILE"
 
+  restore_in_progress && return 0
+  reconcile_windows
+
   if is_screen_locked; then
     return 0
   fi
-
   if ! [[ "$last" =~ ^[0-9]+$ ]]; then
     return 0
   fi
 
   delta=$((now - last))
-  if [ "$last" -le 0 ] || [ "$delta" -le 0 ]; then
-    return 0
-  fi
-
-  # If the heartbeat stopped for longer than the cutoff, assume sleep/suspend and
-  # do not credit the gap to any window.
-  if [ "$delta" -gt "$SLEEP_GAP_CUTOFF" ]; then
+  if [ "$last" -le 0 ] || [ "$delta" -le 0 ] || [ "$delta" -gt "$SLEEP_GAP_CUTOFF" ]; then
     return 0
   fi
 
   active_windows=$(attached_active_windows)
   [ -n "$active_windows" ] || return 0
 
-  server=$(server_key)
+  generation=$(current_server_generation)
   bucket=$((now / BUCKET_SECONDS * BUCKET_SECONDS))
   sep=$'\t'
   sql="BEGIN;"
 
-  while IFS="$sep" read -r sid sname idx wid wname path; do
+  while IFS="$sep" read -r sname idx wid wname path; do
     [ -n "${wid:-}" ] || continue
-    sql+="INSERT INTO usage_buckets (server_key, window_id, bucket_start, session_id, session_name, window_index, window_name, pane_current_path, seconds, updated_at, alive) VALUES ($(q "$server"), $(q "$wid"), $bucket, $(q "$sid"), $(q "$sname"), $(q "$idx"), $(q "$wname"), $(q "$path"), $delta, $now, 1) ON CONFLICT(server_key, window_id, bucket_start) DO UPDATE SET session_id = excluded.session_id, session_name = excluded.session_name, window_index = excluded.window_index, window_name = excluded.window_name, pane_current_path = excluded.pane_current_path, seconds = usage_buckets.seconds + excluded.seconds, updated_at = excluded.updated_at, alive = 1;"
+    usage_id=$(sqlite "SELECT logical_window_id FROM window_locations WHERE server_generation = $(q "$generation") AND tmux_window_id = $(q "$wid") AND alive = 1;")
+    [ -n "$usage_id" ] || continue
+    sql+="INSERT INTO usage_buckets (logical_window_id, bucket_start, session_name, window_index, window_name, pane_current_path, seconds, updated_at) VALUES ($(q "$usage_id"), $bucket, $(q "$sname"), $(q "$idx"), $(q "$wname"), $(q "$path"), $delta, $now) ON CONFLICT(logical_window_id, bucket_start) DO UPDATE SET session_name = excluded.session_name, window_index = excluded.window_index, window_name = excluded.window_name, pane_current_path = excluded.pane_current_path, seconds = usage_buckets.seconds + excluded.seconds, updated_at = excluded.updated_at;"
   done <<< "$active_windows"
 
   sql+="COMMIT;"
+  restore_in_progress && return 0
   printf '%s' "$sql" | sqlite3 "$DB"
 }
 
 report() {
   init_db
   if [ "${TMUX_WINDOW_USAGE_SKIP_REFRESH:-}" != 1 ]; then
-    refresh_window_liveness
+    reconcile_windows
   fi
 
-  local since before now lower upper server
+  local since before now lower upper generation
   since="${1:-$DEFAULT_TODAY_SECONDS}"
   before="${2:-0}"
   now=$(date +%s)
   lower=$((now - since))
   upper=$((now - before))
-  server=$(server_key)
+  generation=$(current_server_generation)
 
   sqlite -separator $'\t' \
-    "SELECT window_id, SUM(seconds) AS total_seconds
-       FROM usage_buckets
-      WHERE server_key = $(q "$server")
-        AND alive = 1
-        AND bucket_start >= $lower
-        AND bucket_start < $upper
-      GROUP BY window_id
-      HAVING total_seconds > 0
+    "SELECT locations.tmux_window_id, SUM(usage.seconds) AS total_seconds
+       FROM window_locations AS locations
+       JOIN usage_buckets AS usage USING (logical_window_id)
+      WHERE locations.server_generation = $(q "$generation")
+        AND locations.alive = 1
+        AND usage.bucket_start >= $lower
+        AND usage.bucket_start < $upper
+      GROUP BY locations.tmux_window_id
+     HAVING total_seconds > 0
       ORDER BY total_seconds DESC
       LIMIT 50;"
 }
@@ -181,62 +390,87 @@ report() {
 sections() {
   init_db
   if [ "${TMUX_WINDOW_USAGE_SKIP_REFRESH:-}" != 1 ]; then
-    refresh_window_liveness
+    reconcile_windows
   fi
 
-  local today_seconds older_seconds now today_lower older_lower server
+  local today_seconds older_seconds now today_lower older_lower generation
   today_seconds="${1:-$DEFAULT_TODAY_SECONDS}"
   older_seconds="${2:-$DEFAULT_OLDER_SECONDS}"
   now=$(date +%s)
   today_lower=$((now - today_seconds))
   older_lower=$((now - older_seconds))
-  server=$(server_key)
+  generation=$(current_server_generation)
 
   sqlite -separator $'\t' \
-    "WITH previous_anchor AS (
-       SELECT MAX(bucket_start) AS anchor
-         FROM usage_buckets
-        WHERE server_key = $(q "$server")
+    "WITH live AS (
+       SELECT tmux_window_id, logical_window_id
+         FROM window_locations
+        WHERE server_generation = $(q "$generation")
           AND alive = 1
-          AND bucket_start < $today_lower
-          AND seconds > 0
+     ),
+     previous_anchor AS (
+       SELECT MAX(usage.bucket_start) AS anchor
+         FROM usage_buckets AS usage
+         JOIN live USING (logical_window_id)
+        WHERE usage.bucket_start < $today_lower
+          AND usage.seconds > 0
      ),
      grouped AS (
        SELECT 'today' AS section,
-              window_id,
-              SUM(seconds) AS total_seconds
-         FROM usage_buckets
-        WHERE server_key = $(q "$server")
-          AND alive = 1
-          AND bucket_start >= $today_lower
-          AND bucket_start < $now
-        GROUP BY window_id
+              live.tmux_window_id,
+              SUM(usage.seconds) AS total_seconds
+         FROM usage_buckets AS usage
+         JOIN live USING (logical_window_id)
+        WHERE usage.bucket_start >= $today_lower
+          AND usage.bucket_start < $now
+        GROUP BY live.tmux_window_id
        UNION ALL
        SELECT 'previous' AS section,
-              window_id,
-              SUM(seconds) AS total_seconds
-         FROM usage_buckets, previous_anchor
-        WHERE server_key = $(q "$server")
-          AND alive = 1
-          AND anchor IS NOT NULL
-          AND bucket_start >= anchor - 86400
-          AND bucket_start <= anchor
-        GROUP BY window_id
+              live.tmux_window_id,
+              SUM(usage.seconds) AS total_seconds
+         FROM usage_buckets AS usage
+         JOIN live USING (logical_window_id)
+         CROSS JOIN previous_anchor
+        WHERE anchor IS NOT NULL
+          AND usage.bucket_start >= anchor - 86400
+          AND usage.bucket_start <= anchor
+        GROUP BY live.tmux_window_id
        UNION ALL
        SELECT 'older' AS section,
-              window_id,
-              SUM(seconds) AS total_seconds
-         FROM usage_buckets
-        WHERE server_key = $(q "$server")
-          AND alive = 1
-          AND bucket_start >= $older_lower
-          AND bucket_start < $today_lower
-        GROUP BY window_id
+              live.tmux_window_id,
+              SUM(usage.seconds) AS total_seconds
+         FROM usage_buckets AS usage
+         JOIN live USING (logical_window_id)
+        WHERE usage.bucket_start >= $older_lower
+          AND usage.bucket_start < $today_lower
+        GROUP BY live.tmux_window_id
      )
-     SELECT section, window_id, total_seconds
+     SELECT section, tmux_window_id, total_seconds
        FROM grouped
       WHERE total_seconds > 0
-      ORDER BY CASE section WHEN 'today' THEN 0 WHEN 'previous' THEN 1 ELSE 2 END, total_seconds DESC;"
+      ORDER BY CASE section WHEN 'today' THEN 0 WHEN 'previous' THEN 1 ELSE 2 END,
+               total_seconds DESC;"
+}
+
+locations() {
+  init_db
+  if [ "${TMUX_WINDOW_USAGE_SKIP_REFRESH:-}" != 1 ]; then
+    reconcile_windows
+  fi
+  local generation
+  generation=$(current_server_generation)
+  sqlite -separator $'\t' \
+    "SELECT tmux_window_id, logical_window_id
+       FROM window_locations
+      WHERE server_generation = $(q "$generation")
+        AND alive = 1
+      ORDER BY tmux_window_id;"
+}
+
+logical_id() {
+  local wid="${1:?window ID is required}"
+  reconcile_windows
+  tmux show-options -wqv -t "$wid" "$WINDOW_USAGE_OPTION"
 }
 
 prune() {
@@ -274,6 +508,13 @@ case "${1:-}" in
   tick)
     tick
     ;;
+  reconcile|refresh-liveness)
+    reconcile_windows
+    ;;
+  migrate)
+    init_db
+    reconcile_windows
+    ;;
   report)
     shift
     report "$@"
@@ -282,9 +523,12 @@ case "${1:-}" in
     shift
     sections "$@"
     ;;
-  refresh-liveness)
-    init_db
-    refresh_window_liveness
+  locations)
+    locations
+    ;;
+  logical-id)
+    shift
+    logical_id "$@"
     ;;
   prune)
     shift
@@ -297,12 +541,15 @@ Usage: $(basename "$0") COMMAND
 Commands:
   daemon              Start the 30s sleep-aware heartbeat daemon
   tick                Record one heartbeat
+  reconcile           Reconcile live tmux windows with logical identities
+  migrate             Migrate legacy data and reconcile live windows
   report [since] [before]
-                      Print window_id and seconds for alive windows
+                      Print window_id and seconds for live windows
   sections [today] [older]
                       Print section, window_id, and seconds for today/older
-  refresh-liveness    Mark usage for closed windows as not alive
-                      Defaults: since=12h, before=0
+  locations           Print live window_id and logical_window_id pairs
+  logical-id WINDOW   Print one window's logical identity
+  refresh-liveness    Alias for reconcile
   prune [seconds]     Delete usage older than the cutoff, default 30d
 EOF
     ;;
