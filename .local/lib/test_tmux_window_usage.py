@@ -89,6 +89,24 @@ class TmuxWindowUsageTest(unittest.TestCase):
                 (usage_id,),
             )
 
+    def test_logical_id_registers_only_the_requested_window(self) -> None:
+        other_window = self.tmux_cli(
+            "new-window", "-d", "-P", "-F", "#{window_id}", "-t", "test", "sleep 60"
+        ).stdout.strip()
+
+        usage_id = self.usage("logical-id", self.window_id).stdout.strip()
+
+        self.assertRegex(usage_id, r"^uw_[0-9a-f]{32}$")
+        self.assertEqual(self.option(), usage_id)
+        other_usage_id = self.tmux_cli(
+            "show-options", "-wqv", "-t", other_window, "@tmux_window_usage_id"
+        ).stdout.strip()
+        self.assertEqual(other_usage_id, "")
+        with self.database() as database:
+            self.assertEqual(
+                database.execute("SELECT COUNT(*) FROM window_locations").fetchone(), (1,)
+            )
+
     def test_live_restore_marker_pauses_identity_assignment(self) -> None:
         self.tmux_cli(
             "set-option", "-g", "@tmux_session_state_restore_pid", str(os.getpid())

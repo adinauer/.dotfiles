@@ -79,10 +79,9 @@ if [ "${1:-}" = "--toggle-favorite" ]; then
       sname="${rest%%:*}"
       idx="${rest##*:}"
       wid=$(tmux display-message -t "$sname:$idx" -p '#{window_id}')
-      "$_window_usage_bin" reconcile >/dev/null
       migrate_favorites
       load_favorites
-      usage_id=$(window_usage_id "$wid")
+      usage_id=$("$_window_usage_bin" logical-id "$wid")
       [ -n "$usage_id" ] || exit 1
       tmp=$(mktemp)
       if is_favorite "$wid"; then
@@ -114,7 +113,6 @@ fi
 
 # Output the session/window list
 if [ "${1:-}" = "--list" ]; then
-  "$_window_usage_bin" reconcile >/dev/null
   collapsed=false
   [ -f "$_collapsed_flag" ] && collapsed=true
   current_window=$(tmux display-message -p '#{window_id}')
@@ -206,7 +204,6 @@ EOF
 
     if [ -x "$_window_usage_bin" ]; then
       TMUX_WINDOW_USAGE_SKIP_REFRESH=1 "$_window_usage_bin" sections "$_favorites_today_seconds" "$_favorites_older_seconds" > "$usage_file" || true
-      "$_window_usage_bin" refresh-liveness >/dev/null 2>&1 &
     fi
 
     mkdir -p "$_recently_finished_dir"

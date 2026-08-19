@@ -491,9 +491,40 @@ locations() {
 }
 
 logical_id() {
-  local wid="${1:?window ID is required}"
-  reconcile_windows
-  tmux show-options -wqv -t "$wid" "$WINDOW_USAGE_OPTION"
+  local wid="${1:?window ID is required}" generation usage_id existing now
+  init_db
+  restore_in_progress && return 1
+  wid=$(tmux display-message -p -t "$wid" '#{window_id}')
+  load_server_generation
+  generation="$SERVER_GENERATION"
+  usage_id=$(tmux show-options -wqv -t "$wid" "$WINDOW_USAGE_OPTION" 2>/dev/null || true)
+  existing=$(sqlite "SELECT logical_window_id FROM window_locations WHERE server_generation = $(q "$generation") AND tmux_window_id = $(q "$wid");")
+
+  if [ -z "$usage_id" ]; then
+    usage_id="${existing:-$(new_usage_id)}"
+    tmux set-option -w -t "$wid" "$WINDOW_USAGE_OPTION" "$usage_id"
+  elif ! valid_usage_id "$usage_id"; then
+    echo "$wid has invalid $WINDOW_USAGE_OPTION: $usage_id" >&2
+    return 1
+  elif [ -n "$existing" ] && [ "$existing" != "$usage_id" ]; then
+    echo "$wid maps to $existing but has $WINDOW_USAGE_OPTION=$usage_id" >&2
+    return 1
+  fi
+
+  now=$(date +%s)
+  sqlite "BEGIN;
+    INSERT OR IGNORE INTO logical_windows (logical_window_id, created_at)
+      VALUES ($(q "$usage_id"), $now);
+    INSERT INTO window_locations (
+      server_generation, tmux_window_id, logical_window_id, first_seen, last_seen, alive
+    ) VALUES (
+      $(q "$generation"), $(q "$wid"), $(q "$usage_id"), $now, $now, 1
+    ) ON CONFLICT(server_generation, tmux_window_id) DO UPDATE SET
+      last_seen = excluded.last_seen,
+      alive = 1
+    WHERE window_locations.logical_window_id = excluded.logical_window_id;
+    COMMIT;"
+  printf '%s\n' "$usage_id"
 }
 
 prune() {
