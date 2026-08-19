@@ -14,19 +14,35 @@ _favorites_older_seconds="${TMUX_FZF_OLDER_SECONDS:-604800}"
 _recently_finished_seconds="${TMUX_FZF_RECENTLY_FINISHED_SECONDS:-43200}"
 _recently_finished_limit="${TMUX_FZF_RECENTLY_FINISHED_LIMIT:-10}"
 
+declare -A _window_usage_ids=()
+declare -A _favorite_ids=()
+
 ensure_favorites_file() {
   mkdir -p "$(dirname "$_favorites_file")"
   touch "$_favorites_file"
 }
 
 window_usage_id() {
-  tmux show-options -wqv -t "$1" @tmux_window_usage_id 2>/dev/null || true
+  local wid="$1"
+  if [ "${_window_usage_ids[$wid]+set}" = set ]; then
+    printf '%s\n' "${_window_usage_ids[$wid]}"
+  else
+    tmux show-options -wqv -t "$wid" @tmux_window_usage_id 2>/dev/null || true
+  fi
+}
+
+load_favorites() {
+  local usage_id
+  _favorite_ids=()
+  while IFS= read -r usage_id; do
+    [ -n "$usage_id" ] && _favorite_ids["$usage_id"]=1
+  done < "$_favorites_file"
 }
 
 is_favorite() {
   local usage_id
   usage_id=$(window_usage_id "$1")
-  [ -n "$usage_id" ] && [ -f "$_favorites_file" ] && grep -Fxq "$usage_id" "$_favorites_file"
+  [ -n "$usage_id" ] && [ "${_favorite_ids[$usage_id]+set}" = set ]
 }
 
 migrate_favorites() {
@@ -65,6 +81,7 @@ if [ "${1:-}" = "--toggle-favorite" ]; then
       wid=$(tmux display-message -t "$sname:$idx" -p '#{window_id}')
       "$_window_usage_bin" reconcile >/dev/null
       migrate_favorites
+      load_favorites
       usage_id=$(window_usage_id "$wid")
       [ -n "$usage_id" ] || exit 1
       tmp=$(mktemp)
@@ -98,7 +115,6 @@ fi
 # Output the session/window list
 if [ "${1:-}" = "--list" ]; then
   "$_window_usage_bin" reconcile >/dev/null
-  migrate_favorites
   collapsed=false
   [ -f "$_collapsed_flag" ] && collapsed=true
   current_window=$(tmux display-message -p '#{window_id}')
@@ -107,6 +123,11 @@ if [ "${1:-}" = "--list" ]; then
   _live_windows_file=$(mktemp)
   tmux list-windows -a -F "#{window_id}${SEP}#{session_id}${SEP}#{session_name}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{pane_current_path}${SEP}#{@tmux_window_usage_id}" > "$_live_windows_file"
   trap 'rm -f "$_live_windows_file"' EXIT
+  while IFS="$SEP" read -r wid _sid _sname _idx _name _path usage_id; do
+    [ -n "${wid:-}" ] && _window_usage_ids["$wid"]="$usage_id"
+  done < "$_live_windows_file"
+  migrate_favorites
+  load_favorites
 
   format_duration() {
     seconds="${1:-0}"

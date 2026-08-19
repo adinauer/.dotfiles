@@ -12,6 +12,8 @@ LAST_TICK_FILE="$STATE_DIR/last_tick"
 SESSION_STATE_BIN="${TMUX_SESSION_STATE_BIN:-$HOME/.local/bin/tmux-session-state}"
 WINDOW_USAGE_OPTION="@tmux_window_usage_id"
 RESTORE_MARKER="@tmux_session_state_restore_pid"
+SERVER_GENERATION_OPTION="@tmux_session_state_generation"
+SERVER_GENERATION=""
 HEARTBEAT_INTERVAL="${TMUX_WINDOW_USAGE_INTERVAL:-30}"
 SLEEP_GAP_CUTOFF="${TMUX_WINDOW_USAGE_SLEEP_CUTOFF:-90}"
 BUCKET_SECONDS="${TMUX_WINDOW_USAGE_BUCKET_SECONDS:-900}"
@@ -24,24 +26,25 @@ sqlite() {
   sqlite3 "$DB" "$@"
 }
 
-sql_escape() {
-  printf '%s' "$1" | sed "s/'/''/g"
-}
-
 q() {
-  printf "'%s'" "$(sql_escape "$1")"
+  local escaped="${1//\'/\'\'}"
+  printf "'%s'" "$escaped"
 }
 
 current_server_pid() {
   tmux display-message -p '#{pid}'
 }
 
-current_server_generation() {
+load_server_generation() {
+  [ -n "$SERVER_GENERATION" ] && return
   if [ -n "${TMUX_WINDOW_USAGE_SERVER_GENERATION:-}" ]; then
-    printf '%s\n' "$TMUX_WINDOW_USAGE_SERVER_GENERATION"
+    SERVER_GENERATION="$TMUX_WINDOW_USAGE_SERVER_GENERATION"
     return
   fi
-  "$SESSION_STATE_BIN" generation
+  SERVER_GENERATION=$(tmux show-options -gqv "$SERVER_GENERATION_OPTION" 2>/dev/null || true)
+  if [ -z "$SERVER_GENERATION" ]; then
+    SERVER_GENERATION=$("$SESSION_STATE_BIN" generation)
+  fi
 }
 
 valid_usage_id() {
@@ -124,7 +127,8 @@ migrate_legacy_db() {
   sqlite "PRAGMA wal_checkpoint(FULL); PRAGMA journal_mode=DELETE;" >/dev/null
 
   current_pid=$(current_server_pid)
-  generation=$(current_server_generation)
+  load_server_generation
+  generation="$SERVER_GENERATION"
   timestamp=$(date -u +%Y-%m-%dT%H%M%SZ)
   backup="$STATE_DIR/usage.sqlite.v1-backup-$timestamp"
   temporary="$STATE_DIR/usage.sqlite.new.$$"
@@ -249,7 +253,9 @@ reconcile_windows() {
   restore_in_progress && return 0
 
   local generation now sep windows sql in_list wid usage_id existing
-  generation=$(current_server_generation)
+  local -A existing_by_window=()
+  load_server_generation
+  generation="$SERVER_GENERATION"
   now=$(date +%s)
   sep=$'\t'
   windows=$(tmux list-windows -a -F "#{window_id}${sep}#{@tmux_window_usage_id}" 2>/dev/null \
@@ -257,9 +263,27 @@ reconcile_windows() {
   sql="BEGIN;"
   in_list=""
 
+  while IFS="$sep" read -r wid _usage_id; do
+    [ -n "${wid:-}" ] || continue
+    if [ -n "$in_list" ]; then
+      in_list+=", "
+    fi
+    in_list+=$(q "$wid")
+  done <<< "$windows"
+
+  if [ -n "$in_list" ]; then
+    while IFS="$sep" read -r wid existing; do
+      [ -n "${wid:-}" ] && existing_by_window["$wid"]="$existing"
+    done < <(sqlite -separator "$sep" \
+      "SELECT tmux_window_id, logical_window_id
+         FROM window_locations
+        WHERE server_generation = $(q "$generation")
+          AND tmux_window_id IN ($in_list);")
+  fi
+
   while IFS="$sep" read -r wid usage_id; do
     [ -n "${wid:-}" ] || continue
-    existing=$(sqlite "SELECT logical_window_id FROM window_locations WHERE server_generation = $(q "$generation") AND tmux_window_id = $(q "$wid");")
+    existing="${existing_by_window[$wid]:-}"
 
     if [ -z "${usage_id:-}" ]; then
       if [ -n "$existing" ]; then
@@ -278,11 +302,6 @@ reconcile_windows() {
 
     sql+="INSERT OR IGNORE INTO logical_windows (logical_window_id, created_at) VALUES ($(q "$usage_id"), $now);"
     sql+="INSERT INTO window_locations (server_generation, tmux_window_id, logical_window_id, first_seen, last_seen, alive) VALUES ($(q "$generation"), $(q "$wid"), $(q "$usage_id"), $now, $now, 1) ON CONFLICT(server_generation, tmux_window_id) DO UPDATE SET last_seen = excluded.last_seen, alive = 1 WHERE window_locations.logical_window_id = excluded.logical_window_id;"
-
-    if [ -n "$in_list" ]; then
-      in_list+=", "
-    fi
-    in_list+=$(q "$wid")
   done <<< "$windows"
 
   if [ -n "$in_list" ]; then
@@ -342,7 +361,8 @@ tick() {
   active_windows=$(attached_active_windows)
   [ -n "$active_windows" ] || return 0
 
-  generation=$(current_server_generation)
+  load_server_generation
+  generation="$SERVER_GENERATION"
   bucket=$((now / BUCKET_SECONDS * BUCKET_SECONDS))
   sep=$'\t'
   sql="BEGIN;"
@@ -371,7 +391,8 @@ report() {
   now=$(date +%s)
   lower=$((now - since))
   upper=$((now - before))
-  generation=$(current_server_generation)
+  load_server_generation
+  generation="$SERVER_GENERATION"
 
   sqlite -separator $'\t' \
     "SELECT locations.tmux_window_id, SUM(usage.seconds) AS total_seconds
@@ -399,7 +420,8 @@ sections() {
   now=$(date +%s)
   today_lower=$((now - today_seconds))
   older_lower=$((now - older_seconds))
-  generation=$(current_server_generation)
+  load_server_generation
+  generation="$SERVER_GENERATION"
 
   sqlite -separator $'\t' \
     "WITH live AS (
@@ -458,7 +480,8 @@ locations() {
     reconcile_windows
   fi
   local generation
-  generation=$(current_server_generation)
+  load_server_generation
+  generation="$SERVER_GENERATION"
   sqlite -separator $'\t' \
     "SELECT tmux_window_id, logical_window_id
        FROM window_locations

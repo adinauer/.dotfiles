@@ -75,6 +75,10 @@ class TmuxWindowUsageTest(unittest.TestCase):
         self.usage("reconcile")
         self.assertEqual(self.option(), usage_id)
         generation = self.usage_generation()
+        published_generation = self.tmux_cli(
+            "show-options", "-gqv", "@tmux_session_state_generation"
+        ).stdout.strip()
+        self.assertEqual(published_generation, generation)
         with self.database() as database:
             self.assertEqual(
                 database.execute(

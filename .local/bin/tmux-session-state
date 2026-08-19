@@ -31,6 +31,7 @@ SCHEMA_VERSION = 2
 SAVE_INTERVAL_SECONDS = 30
 RETENTION_COUNT = 20
 RESTORE_MARKER = "@tmux_session_state_restore_pid"
+SERVER_GENERATION_OPTION = "@tmux_session_state_generation"
 WINDOW_USAGE_OPTION = "@tmux_window_usage_id"
 WINDOW_USAGE_ID_PATTERN = re.compile(r"uw_[0-9a-f]{32}")
 FIELD_SEPARATOR = "\x1f"
@@ -1486,6 +1487,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         tmux = Tmux.current()
         identity = tmux.identity()
+        tmux.command("set-option", "-g", SERVER_GENERATION_OPTION, identity.generation)
         if args.command == "save":
             save(tmux, identity)
             return 0
