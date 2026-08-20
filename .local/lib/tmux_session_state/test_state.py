@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import json
 import os
 import runpy
 import socket
@@ -14,6 +16,10 @@ SCRIPT = Path(__file__).resolve().parents[2] / "bin" / "tmux-session-state"
 STATE = runpy.run_path(str(SCRIPT))
 Tmux = STATE["Tmux"]
 capture_snapshot = STATE["capture_snapshot"]
+atomic_write_snapshot = STATE["atomic_write_snapshot"]
+recent_restore_snapshots = STATE["recent_restore_snapshots"]
+snapshot_decreases = STATE["snapshot_decreases"]
+group_snapshots_by_generation = STATE["group_snapshots_by_generation"]
 prepare_restore = STATE["prepare_restore"]
 current_topology = STATE["current_topology"]
 stage_restore = STATE["stage_restore"]
@@ -22,6 +28,60 @@ launch_application_panes = STATE["launch_application_panes"]
 validate_snapshot = STATE["validate_snapshot"]
 StateError = STATE["StateError"]
 WINDOW_USAGE_OPTION = STATE["WINDOW_USAGE_OPTION"]
+process_started = STATE["process_started"]
+
+SESSION_ID = "12345678-1234-7123-8123-123456789abc"
+
+
+def synthetic_snapshot(
+    saved_at: str,
+    restores: list[str],
+    *,
+    kind: str = "auto",
+    pane_prefix: str = "%",
+) -> dict:
+    windows = []
+    for index, restore_type in enumerate(restores, 1):
+        pane_id = f"{pane_prefix}{index}"
+        windows.append(
+            {
+                "sourceId": f"@{pane_prefix}{index}",
+                "index": index,
+                "name": f"window-{index}",
+                "active": index == 1,
+                "layout": "layout",
+                "visibleLayout": "layout",
+                "zoomed": False,
+                "activePaneId": pane_id,
+                "panes": [
+                    {
+                        "sourceId": pane_id,
+                        "index": 1,
+                        "cwd": "/tmp",
+                        "restore": {"type": restore_type},
+                    }
+                ],
+            }
+        )
+    return {
+        "version": 2,
+        "kind": kind,
+        "serverGeneration": "previous-generation",
+        "savedAt": saved_at,
+        "server": {},
+        "preferredSelection": None,
+        "sessions": [
+            {
+                "sourceId": "$1",
+                "name": "test",
+                "created": 1,
+                "activity": 1,
+                "attached": 0,
+                "windows": windows,
+            }
+        ],
+        "warnings": [],
+    }
 
 
 class TmuxSessionStateTest(unittest.TestCase):
@@ -55,6 +115,7 @@ else:
         self.old_environ = os.environ.copy()
         os.environ["HOP_FEATURES_DIR"] = str(self.features)
         os.environ["XDG_RUNTIME_DIR"] = str(self.runtime)
+        os.environ["XDG_STATE_HOME"] = str(self.root / "state")
         os.environ["TMUX_SESSION_STATE_NVIM_BIN"] = str(self.fake_nvim)
         os.environ["PATH"] = f"{self.bin}{os.pathsep}{os.environ['PATH']}"
         self.nvim_log = self.root / "nvim.log"
@@ -95,8 +156,196 @@ else:
     def set_pane_option(self, pane_id: str, key: str, value: str) -> None:
         self.tmux_cli("set-option", "-p", "-t", pane_id, key, value)
 
+    def write_pi_session(self) -> Path:
+        session = self.root / "pi-session.jsonl"
+        entries = [
+            {
+                "type": "session",
+                "version": 3,
+                "id": SESSION_ID,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cwd": str(self.root),
+            },
+            {
+                "type": "custom",
+                "id": "resume-profile",
+                "parentId": None,
+                "timestamp": "2026-01-01T00:00:01Z",
+                "customType": "ai-resume-profile",
+                "data": {"version": 1, "argv": []},
+            },
+        ]
+        session.write_text(
+            "\n".join(json.dumps(entry) for entry in entries) + "\n", encoding="utf-8"
+        )
+        return session
+
+    def set_pi_metadata(self, pane_id: str, pid: int, started: str) -> None:
+        self.set_pane_option(pane_id, "@ai_session_id", SESSION_ID)
+        self.set_pane_option(pane_id, "@ai_session_file", str(self.write_pi_session()))
+        self.set_pane_option(pane_id, "@ai_session_pid", str(pid))
+        self.set_pane_option(pane_id, "@ai_session_process_started", started)
+
     def pane_restore(self, snapshot: dict) -> dict:
         return snapshot["sessions"][0]["windows"][0]["panes"][0]["restore"]
+
+    def test_writes_rotating_manual_and_auto_revisions(self) -> None:
+        manual = capture_snapshot(self.tmux, self.identity, kind="manual")
+        manual["savedAt"] = "2026-01-01T00:00:00.000001Z"
+        automatic = copy.deepcopy(manual)
+        automatic["kind"] = "auto"
+        automatic["savedAt"] = "2026-01-01T00:00:30.000001Z"
+
+        manual_path = atomic_write_snapshot(manual)
+        automatic_path = atomic_write_snapshot(automatic)
+
+        self.assertNotEqual(manual_path, automatic_path)
+        self.assertEqual(manual_path.parent, automatic_path.parent)
+        self.assertTrue(manual_path.name.endswith("-manual.json"))
+        self.assertTrue(automatic_path.name.endswith("-auto.json"))
+        self.assertEqual(len(list(manual_path.parent.glob("*.json"))), 2)
+
+    def test_rotates_auto_and_manual_revisions_independently(self) -> None:
+        state_globals = atomic_write_snapshot.__globals__
+        old_auto = state_globals["AUTO_RETENTION_COUNT"]
+        old_manual = state_globals["MANUAL_RETENTION_COUNT"]
+        state_globals["AUTO_RETENTION_COUNT"] = 2
+        state_globals["MANUAL_RETENTION_COUNT"] = 2
+        try:
+            base = capture_snapshot(self.tmux, self.identity)
+            for kind in ("auto", "manual"):
+                for second in range(3):
+                    snapshot = copy.deepcopy(base)
+                    snapshot["kind"] = kind
+                    snapshot["savedAt"] = f"2026-01-01T00:00:0{second}.000001Z"
+                    atomic_write_snapshot(snapshot)
+        finally:
+            state_globals["AUTO_RETENTION_COUNT"] = old_auto
+            state_globals["MANUAL_RETENTION_COUNT"] = old_manual
+
+        directory = (
+            Path(os.environ["XDG_STATE_HOME"])
+            / "tmux-session-state"
+            / "snapshots"
+            / self.identity.generation
+        )
+        self.assertEqual(len(list(directory.glob("*-auto.json"))), 2)
+        self.assertEqual(len(list(directory.glob("*-manual.json"))), 2)
+
+    def test_detects_tool_count_decreases_across_recent_snapshots(self) -> None:
+        healthy = synthetic_snapshot(
+            "2026-01-01T00:00:00Z", ["pi", "pi", "pi", "pi", "nvim"]
+        )
+        partial = synthetic_snapshot(
+            "2026-01-01T00:00:30Z", ["pi", "pi", "shell", "shell", "shell"]
+        )
+        newest = synthetic_snapshot(
+            "2026-01-01T00:01:00Z", ["shell", "shell", "shell", "shell", "shell"]
+        )
+
+        decreases = snapshot_decreases(
+            [
+                (Path("newest.json"), newest),
+                (Path("partial.json"), partial),
+                (Path("healthy.json"), healthy),
+            ]
+        )
+
+        self.assertEqual(decreases["Pi"], (2, 0))
+        self.assertEqual(decreases["Neovim"], (1, 0))
+
+    def test_detects_session_window_and_pane_decreases(self) -> None:
+        older = synthetic_snapshot(
+            "2026-01-01T00:00:00Z", ["shell", "shell", "shell"]
+        )
+        older["sessions"].append(copy.deepcopy(older["sessions"][0]))
+        older["sessions"][1]["sourceId"] = "$2"
+        newer = synthetic_snapshot("2026-01-01T00:00:30Z", ["shell", "shell"])
+
+        decreases = snapshot_decreases(
+            [(Path("newer.json"), newer), (Path("older.json"), older)]
+        )
+
+        self.assertEqual(
+            decreases,
+            {"sessions": (2, 1), "windows": (3, 2), "panes": (3, 2)},
+        )
+
+    def test_detects_a_transient_decrease_even_if_latest_recovered(self) -> None:
+        older = synthetic_snapshot(
+            "2026-01-01T00:00:00Z", ["pi", "pi", "pi"]
+        )
+        partial = synthetic_snapshot(
+            "2026-01-01T00:00:30Z", ["pi", "shell", "shell"]
+        )
+        newest = synthetic_snapshot(
+            "2026-01-01T00:01:00Z", ["pi", "pi", "pi"]
+        )
+
+        decreases = snapshot_decreases(
+            [
+                (Path("newest.json"), newest),
+                (Path("partial.json"), partial),
+                (Path("older.json"), older),
+            ]
+        )
+
+        self.assertEqual(decreases, {"Pi": (3, 1)})
+
+    def test_does_not_flag_equal_or_increasing_counts(self) -> None:
+        older = synthetic_snapshot("2026-01-01T00:00:00Z", ["pi", "shell"])
+        newest = synthetic_snapshot(
+            "2026-01-01T00:00:30Z", ["pi", "nvim", "shell"]
+        )
+
+        self.assertEqual(
+            snapshot_decreases(
+                [(Path("newest.json"), newest), (Path("older.json"), older)]
+            ),
+            {},
+        )
+
+    def test_only_compares_the_configured_number_of_recent_snapshots(self) -> None:
+        snapshots = [
+            (
+                Path(f"snapshot-{second}.json"),
+                synthetic_snapshot(
+                    f"2026-01-01T00:00:{second:02d}Z", ["shell", "shell"]
+                ),
+            )
+            for second in range(10, 0, -1)
+        ]
+        snapshots.append(
+            (
+                Path("oldest.json"),
+                synthetic_snapshot("2026-01-01T00:00:00Z", ["pi", "shell"]),
+            )
+        )
+
+        self.assertEqual(len(recent_restore_snapshots(snapshots)), 10)
+        self.assertEqual(snapshot_decreases(snapshots), {})
+
+    def test_groups_revisions_by_server_generation(self) -> None:
+        newest = synthetic_snapshot("2026-01-01T00:01:00Z", ["shell"])
+        older = synthetic_snapshot("2026-01-01T00:00:30Z", ["shell"])
+        other = synthetic_snapshot("2026-01-01T00:00:00Z", ["shell"])
+        other["serverGeneration"] = "other-generation"
+
+        generations = group_snapshots_by_generation(
+            [
+                (Path("newest.json"), newest),
+                (Path("older.json"), older),
+                (Path("other.json"), other),
+            ]
+        )
+
+        self.assertEqual(
+            [generation for generation, _revisions in generations],
+            ["previous-generation", "other-generation"],
+        )
+        self.assertEqual(
+            [len(revisions) for _generation, revisions in generations], [2, 1]
+        )
 
     def test_captures_and_restores_window_usage_identity(self) -> None:
         usage_id = f"uw_{uuid.uuid4().hex}"
@@ -132,6 +381,37 @@ else:
         with self.assertRaisesRegex(StateError, "invalid window usage ID"):
             validate_snapshot(snapshot)
 
+    def test_captures_live_pi_session(self) -> None:
+        pane_id, pane_pid, _window_id = self.pane_identity()
+        started = process_started(pane_pid)
+        self.assertIsNotNone(started)
+        self.set_pi_metadata(pane_id, pane_pid, started)
+
+        snapshot = capture_snapshot(self.tmux, self.identity)
+
+        self.assertEqual(
+            self.pane_restore(snapshot),
+            {
+                "type": "pi",
+                "sessionId": SESSION_ID,
+                "sessionFile": str((self.root / "pi-session.jsonl").resolve()),
+            },
+        )
+
+    def test_captures_interrupted_pi_after_its_process_exits(self) -> None:
+        process = subprocess.Popen(["sleep", "60"])
+        started = process_started(process.pid)
+        self.assertIsNotNone(started)
+        process.terminate()
+        process.wait(timeout=5)
+        pane_id, _pane_pid, _window_id = self.pane_identity()
+        self.set_pi_metadata(pane_id, process.pid, started)
+
+        snapshot = capture_snapshot(self.tmux, self.identity)
+
+        self.assertEqual(self.pane_restore(snapshot)["type"], "pi")
+        self.assertEqual(snapshot["warnings"], [])
+
     def test_captures_valid_generic_neovim(self) -> None:
         pane_id, pane_pid, _window_id = self.pane_identity()
         self.set_pane_option(pane_id, "@nvim_restore_version", "1")
@@ -142,6 +422,20 @@ else:
 
         self.assertEqual(self.pane_restore(snapshot), {"type": "nvim"})
         self.assertNotIn("@nvim_pid", str(snapshot))
+
+    def test_captures_interrupted_neovim_after_its_process_exits(self) -> None:
+        process = subprocess.Popen(["sleep", "60"])
+        process.terminate()
+        process.wait(timeout=5)
+        pane_id, _pane_pid, _window_id = self.pane_identity()
+        self.set_pane_option(pane_id, "@nvim_restore_version", "1")
+        self.set_pane_option(pane_id, "@nvim_restore_kind", "generic")
+        self.set_pane_option(pane_id, "@nvim_pid", str(process.pid))
+
+        snapshot = capture_snapshot(self.tmux, self.identity)
+
+        self.assertEqual(self.pane_restore(snapshot), {"type": "nvim"})
+        self.assertEqual(snapshot["warnings"], [])
 
     def test_invalid_neovim_pid_fails_closed(self) -> None:
         pane_id, _pane_pid, _window_id = self.pane_identity()

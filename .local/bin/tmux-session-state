@@ -29,7 +29,18 @@ from tmux_session_state import ProfileError, load_session_profile  # noqa: E402
 
 SCHEMA_VERSION = 2
 SAVE_INTERVAL_SECONDS = 30
-RETENTION_COUNT = 20
+AUTO_RETENTION_COUNT = 120
+MANUAL_RETENTION_COUNT = 20
+GENERATION_RETENTION_COUNT = 3
+RESTORE_LOOKBACK_COUNT = 10
+SNAPSHOT_METRIC_LABELS = (
+    "sessions",
+    "windows",
+    "panes",
+    "Pi",
+    "Neovim",
+    "topic Neovim",
+)
 RESTORE_MARKER = "@tmux_session_state_restore_pid"
 SERVER_GENERATION_OPTION = "@tmux_session_state_generation"
 WINDOW_USAGE_OPTION = "@tmux_window_usage_id"
@@ -319,21 +330,20 @@ def validate_pi_pane(tmux: Tmux, pane: dict[str, Any]) -> tuple[dict[str, str] |
         pid = int(raw_pid)
     except ValueError:
         return None, "Pi PID is invalid"
-    info = process_info(pid)
-    if info is None:
-        return None, "Pi PID is not alive"
-    _ppid, tty, actual_started = info
-    if actual_started != recorded_started:
-        return None, "Pi PID start time does not match"
-    if Path(pane["tty"]).name != Path(tty).name:
-        return None, "Pi PID does not own the pane TTY"
-    if not process_is_descendant(pid, pane["panePid"]):
-        return None, "Pi PID is not in the pane process tree"
-
     try:
         profile = load_session_profile(session_file, expected_session_id=session_id)
     except (OSError, ProfileError) as error:
         return None, str(error)
+
+    info = process_info(pid)
+    if info is not None:
+        _ppid, tty, actual_started = info
+        if actual_started != recorded_started:
+            return None, "Pi PID start time does not match"
+        if Path(pane["tty"]).name != Path(tty).name:
+            return None, "Pi PID does not own the pane TTY"
+        if not process_is_descendant(pid, pane["panePid"]):
+            return None, "Pi PID is not in the pane process tree"
     return {
         "type": "pi",
         "sessionId": profile.session_id,
@@ -360,8 +370,13 @@ def validate_nvim_pane(
         pid = int(values["@nvim_pid"] or "")
     except ValueError:
         return None, "Neovim PID is invalid"
-    if not pid_alive(pid):
-        return None, "Neovim PID is not alive"
+    info = process_info(pid)
+    if info is None:
+        if kind == "generic":
+            return {"type": "nvim"}, None
+        if topic is None:
+            return None, "topic Neovim pane has no valid session topic"
+        return {"type": "hop-topic-nvim"}, None
     if not process_is_descendant(pid, pane["panePid"]):
         return None, "Neovim PID is not in the pane process tree"
     if kind == "generic":
@@ -414,7 +429,9 @@ def marker_is_live(tmux: Tmux) -> bool:
         return False
 
 
-def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
+def capture_snapshot(
+    tmux: Tmux, identity: ServerIdentity, *, kind: str = "auto"
+) -> dict[str, Any]:
     sessions_rows = tmux.lines(
         "list-sessions",
         fields=("session_id", "session_name", "session_created", "session_activity", "session_attached"),
@@ -587,6 +604,7 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
 
     return {
         "version": SCHEMA_VERSION,
+        "kind": kind,
         "serverGeneration": identity.generation,
         "savedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "server": {
@@ -600,10 +618,24 @@ def capture_snapshot(tmux: Tmux, identity: ServerIdentity) -> dict[str, Any]:
     }
 
 
-def atomic_write_snapshot(snapshot: dict[str, Any], generation: str) -> Path:
+def snapshot_generation_dir(generation: str) -> Path:
+    return snapshots_dir() / generation
+
+
+def snapshot_filename(snapshot: dict[str, Any]) -> str:
+    saved_at = datetime.fromisoformat(snapshot["savedAt"].replace("Z", "+00:00"))
+    stamp = saved_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
+    return f"{stamp}-{snapshot['kind']}.json"
+
+
+def atomic_write_snapshot(snapshot: dict[str, Any]) -> Path:
     ensure_state_dirs()
-    destination = snapshots_dir() / f"{generation}.json"
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{generation}.", suffix=".tmp", dir=snapshots_dir())
+    generation = snapshot["serverGeneration"]
+    directory = snapshot_generation_dir(generation)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    destination = directory / snapshot_filename(snapshot)
+    fd, temporary_name = tempfile.mkstemp(prefix=".snapshot.", suffix=".tmp", dir=directory)
     temporary = Path(temporary_name)
     try:
         os.fchmod(fd, 0o600)
@@ -614,7 +646,7 @@ def atomic_write_snapshot(snapshot: dict[str, Any], generation: str) -> Path:
             os.fsync(output.fileno())
         os.replace(temporary, destination)
         os.chmod(destination, 0o600)
-        directory_fd = os.open(snapshots_dir(), os.O_RDONLY)
+        directory_fd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
         finally:
@@ -627,33 +659,62 @@ def atomic_write_snapshot(snapshot: dict[str, Any], generation: str) -> Path:
 
 
 def prune_snapshots(current_generation: str) -> None:
-    files = sorted(snapshots_dir().glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
-    protected = snapshots_dir() / f"{current_generation}.json"
-    keep = set(files[:RETENTION_COUNT])
-    keep.add(protected)
-    for path in files:
-        if path not in keep:
-            path.unlink(missing_ok=True)
+    directories = [path for path in snapshots_dir().iterdir() if path.is_dir()]
+    for directory in directories:
+        files = sorted(directory.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+        automatic = [path for path in files if path.name.endswith("-auto.json")]
+        manual = [path for path in files if path.name.endswith("-manual.json")]
+        keep = set(automatic[:AUTO_RETENTION_COUNT] + manual[:MANUAL_RETENTION_COUNT])
+        for path in files:
+            if path not in keep:
+                path.unlink(missing_ok=True)
+
+    directories = [
+        path
+        for path in snapshots_dir().iterdir()
+        if path.is_dir() and any(path.glob("*.json"))
+    ]
+    directories.sort(
+        key=lambda path: max(snapshot.stat().st_mtime for snapshot in path.glob("*.json")),
+        reverse=True,
+    )
+    protected = snapshot_generation_dir(current_generation)
+    keep_directories = set(directories[:GENERATION_RETENTION_COUNT])
+    keep_directories.add(protected)
+    for directory in directories:
+        if directory not in keep_directories:
+            shutil.rmtree(directory)
 
 
-def save(tmux: Tmux, identity: ServerIdentity, *, quiet: bool = False) -> Path | None:
+def save(
+    tmux: Tmux,
+    identity: ServerIdentity,
+    *,
+    kind: str = "manual",
+    quiet: bool = False,
+) -> Path | None:
+    if kind not in ("auto", "manual"):
+        raise StateError(f"invalid snapshot kind: {kind}")
     if marker_is_live(tmux):
         if not quiet:
             print("Restore is in progress; snapshot skipped.")
         return None
     if not tmux.still_is(identity):
         raise StateError("tmux server generation changed before snapshot")
-    snapshot = capture_snapshot(tmux, identity)
+    snapshot = capture_snapshot(tmux, identity, kind=kind)
     if marker_is_live(tmux):
         if not quiet:
             print("Restore started during capture; snapshot skipped.")
         return None
     if not tmux.still_is(identity):
         raise StateError("tmux server generation changed during snapshot")
-    path = atomic_write_snapshot(snapshot, identity.generation)
+    path = atomic_write_snapshot(snapshot)
     if not quiet:
         sessions, windows, panes, _pi, _nvim, _topic_nvim = snapshot_counts(snapshot)
-        print(f"Saved {sessions} sessions, {windows} windows, {panes} panes to {path}")
+        print(
+            f"Saved {kind} snapshot with {sessions} sessions, {windows} windows, "
+            f"{panes} panes to {path}"
+        )
     return path
 
 
@@ -676,6 +737,9 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
     require(snapshot, dict, label)
     if snapshot.get("version") != SCHEMA_VERSION:
         raise StateError(f"{label}: unsupported snapshot version")
+    kind = require(snapshot.get("kind"), str, "snapshot kind")
+    if kind not in ("auto", "manual"):
+        raise StateError(f"{label}: invalid snapshot kind")
     require(snapshot.get("serverGeneration"), str, "server generation")
     saved_at = require(snapshot.get("savedAt"), str, "save timestamp")
     try:
@@ -802,21 +866,27 @@ def validate_snapshot(snapshot: Any, label: str = "data") -> None:
             raise StateError(f"{label}: preferred selection is invalid")
 
 
-def available_snapshots(current_generation: str) -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
+def load_snapshots() -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
     ensure_state_dirs()
     valid: list[tuple[Path, dict[str, Any]]] = []
     errors: list[str] = []
-    for path in snapshots_dir().glob("*.json"):
+    for path in snapshots_dir().glob("*/*.json"):
         try:
             snapshot = read_snapshot(path)
         except StateError as error:
             errors.append(str(error))
             continue
-        if snapshot["serverGeneration"] == current_generation:
-            continue
         valid.append((path, snapshot))
     valid.sort(key=lambda item: item[1]["savedAt"], reverse=True)
     return valid, errors
+
+
+def available_snapshots(current_generation: str) -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
+    snapshots, errors = load_snapshots()
+    return (
+        [item for item in snapshots if item[1]["serverGeneration"] != current_generation],
+        errors,
+    )
 
 
 def unique_windows(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
@@ -846,6 +916,40 @@ def snapshot_counts(snapshot: dict[str, Any]) -> tuple[int, int, int, int, int, 
     nvim_panes = sum(pane["restore"]["type"] == "nvim" for pane in panes)
     topic_nvim_panes = sum(pane["restore"]["type"] == "hop-topic-nvim" for pane in panes)
     return len(snapshot["sessions"]), len(windows), len(panes), pi_panes, nvim_panes, topic_nvim_panes
+
+
+def recent_restore_snapshots(
+    snapshots: list[tuple[Path, dict[str, Any]]],
+) -> list[tuple[Path, dict[str, Any]]]:
+    return snapshots[:RESTORE_LOOKBACK_COUNT]
+
+
+def snapshot_decreases(
+    snapshots: list[tuple[Path, dict[str, Any]]],
+) -> dict[str, tuple[int, int]]:
+    recent = recent_restore_snapshots(snapshots)
+    decreases: dict[str, tuple[int, int]] = {}
+    for newer, older in zip(recent, recent[1:]):
+        newer_counts = snapshot_counts(newer[1])
+        older_counts = snapshot_counts(older[1])
+        for label, older_count, newer_count in zip(
+            SNAPSHOT_METRIC_LABELS, older_counts, newer_counts
+        ):
+            if newer_count >= older_count:
+                continue
+            previous = decreases.get(label)
+            if previous is None or older_count - newer_count > previous[0] - previous[1]:
+                decreases[label] = (older_count, newer_count)
+    return decreases
+
+
+def group_snapshots_by_generation(
+    snapshots: list[tuple[Path, dict[str, Any]]],
+) -> list[tuple[str, list[tuple[Path, dict[str, Any]]]]]:
+    generations: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+    for item in snapshots:
+        generations.setdefault(item[1]["serverGeneration"], []).append(item)
+    return list(generations.items())
 
 
 def format_saved_at(value: str) -> str:
@@ -1329,31 +1433,72 @@ def finish_restore(
 
 
 def restore(tmux: Tmux, identity: ServerIdentity) -> int:
-    candidates, errors = available_snapshots(identity.generation)
+    snapshots, errors = available_snapshots(identity.generation)
     for error in errors:
         print(f"Ignoring invalid snapshot: {error}", file=sys.stderr)
-    if not candidates:
+    if not snapshots:
         print("No previous tmux server snapshots are available.")
         return 1
 
-    print("Select a snapshot to restore:\n")
-    for number, (_path, snapshot) in enumerate(candidates, 1):
-        sessions, windows, panes, _pi, _nvim, _topic_nvim = snapshot_counts(snapshot)
+    generations = group_snapshots_by_generation(snapshots)
+    print("Select a tmux server to restore:\n")
+    for number, (generation, revisions) in enumerate(generations, 1):
+        latest = revisions[0][1]
+        sessions, windows, panes, pi_panes, nvim_panes, topic_nvim_panes = snapshot_counts(latest)
         print(
-            f"  {number}. {format_saved_at(snapshot['savedAt'])} — {age(snapshot['savedAt'])} — "
-            f"{sessions} sessions, {windows} windows, {panes} panes"
+            f"  {number}. {generation[-12:]} — {age(latest['savedAt'])} — "
+            f"{len(revisions)} snapshots — {sessions} sessions, {windows} windows, "
+            f"{panes} panes, {pi_panes} Pi, {nvim_panes} Neovim, "
+            f"{topic_nvim_panes} topic Neovim"
         )
     try:
-        raw_selection = input("\nSelection [1]: ").strip()
+        raw_selection = input("\nServer [1]: ").strip()
+        selection = int(raw_selection or "1")
+        if selection < 1:
+            raise IndexError
+        _generation, revisions = generations[selection - 1]
     except EOFError:
         print("Restore cancelled.")
         return 1
-    try:
-        selection = int(raw_selection or "1")
-        path, selected = candidates[selection - 1]
     except (ValueError, IndexError):
-        print("Invalid snapshot selection.", file=sys.stderr)
+        print("Invalid server selection.", file=sys.stderr)
         return 2
+
+    recent = recent_restore_snapshots(revisions)
+    decreases = snapshot_decreases(recent)
+    if decreases:
+        summary = ", ".join(
+            f"{label} {older}→{newer}"
+            for label, (older, newer) in decreases.items()
+        )
+        print(f"\nRecent snapshot decreases detected: {summary}")
+        print("\nSelect a snapshot to restore:\n")
+        print("      saved at             kind              age  sess  win  pane   Pi  Nvim  topic")
+        for number, (_path, snapshot) in enumerate(recent, 1):
+            sessions, windows, panes, pi_panes, nvim_panes, topic_nvim_panes = (
+                snapshot_counts(snapshot)
+            )
+            print(
+                f"  {number:>2}. {format_saved_at(snapshot['savedAt'])} "
+                f"{snapshot['kind']:<6} {age(snapshot['savedAt']):>14} "
+                f"{sessions:>5} {windows:>4} {panes:>5} {pi_panes:>4} "
+                f"{nvim_panes:>5} {topic_nvim_panes:>6}"
+            )
+        try:
+            raw_selection = input("\nSnapshot [1]: ").strip()
+            selection = int(raw_selection or "1")
+            if selection < 1:
+                raise IndexError
+            path, selected = recent[selection - 1]
+        except EOFError:
+            print("Restore cancelled.")
+            return 1
+        except (ValueError, IndexError):
+            print("Invalid snapshot selection.", file=sys.stderr)
+            return 2
+    else:
+        path, selected = revisions[0]
+        print(f"\nNo decreases found in the latest {len(recent)} snapshots; using the newest.")
 
     if not tmux.still_is(identity):
         raise StateError("tmux server generation changed before restore preview")
@@ -1403,35 +1548,48 @@ def restore(tmux: Tmux, identity: ServerIdentity) -> int:
 
 
 def status(tmux: Tmux, identity: ServerIdentity) -> int:
-    candidates, errors = available_snapshots(identity.generation)
-    current_path = snapshots_dir() / f"{identity.generation}.json"
+    snapshots, errors = load_snapshots()
+    generations = dict(group_snapshots_by_generation(snapshots))
+
     print(f"Current generation: {identity.generation}")
     print(f"Socket: {identity.socket_path}")
-    if current_path.exists():
-        try:
-            current = read_snapshot(current_path)
-            sessions, windows, panes, pi_panes, nvim_panes, topic_nvim_panes = snapshot_counts(current)
-            print(
-                f"Current snapshot: {format_saved_at(current['savedAt'])} ({age(current['savedAt'])}), "
-                f"{sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi, "
-                f"{nvim_panes} Neovim, {topic_nvim_panes} topic Neovim"
-            )
-            for warning in current.get("warnings", []):
-                print(f"  warning: {warning}")
-        except StateError as error:
-            print(f"Current snapshot: invalid: {error}")
-    else:
-        print("Current snapshot: not saved yet")
-    print(f"Previous generations: {len(candidates)}")
-    for path, snapshot in candidates:
+    current = generations.pop(identity.generation, [])
+    if current:
+        snapshot = current[0][1]
         sessions, windows, panes, pi_panes, nvim_panes, topic_nvim_panes = snapshot_counts(snapshot)
         print(
-            f"  {path.name}: {format_saved_at(snapshot['savedAt'])} ({age(snapshot['savedAt'])}), "
+            f"Current snapshot: {format_saved_at(snapshot['savedAt'])} [{snapshot['kind']}] "
+            f"({age(snapshot['savedAt'])}), {sessions} sessions, {windows} windows, "
+            f"{panes} panes, {pi_panes} Pi, {nvim_panes} Neovim, "
+            f"{topic_nvim_panes} topic Neovim; {len(current)} revisions retained"
+        )
+        for warning in snapshot.get("warnings", []):
+            print(f"  warning: {warning}")
+    else:
+        print("Current snapshot: not saved yet")
+
+    previous = sorted(
+        generations.items(),
+        key=lambda item: item[1][0][1]["savedAt"],
+        reverse=True,
+    )
+    print(f"Previous generations: {len(previous)}")
+    for generation, revisions in previous:
+        latest = revisions[0][1]
+        sessions, windows, panes, pi_panes, nvim_panes, topic_nvim_panes = snapshot_counts(latest)
+        decreases = snapshot_decreases(revisions)
+        marker = ""
+        if decreases:
+            marker = "; recent decreases: " + ", ".join(
+                f"{label} {older}→{newer}"
+                for label, (older, newer) in decreases.items()
+            )
+        print(
+            f"  {generation}: {len(revisions)} revisions{marker}; newest "
+            f"{format_saved_at(latest['savedAt'])} [{latest['kind']}], "
             f"{sessions} sessions, {windows} windows, {panes} panes, {pi_panes} Pi, "
             f"{nvim_panes} Neovim, {topic_nvim_panes} topic Neovim"
         )
-        for warning in snapshot.get("warnings", []):
-            print(f"    warning: {warning}")
     for error in errors:
         print(f"  invalid: {error}")
     return 0
@@ -1465,7 +1623,7 @@ def daemon(tmux: Tmux, identity: ServerIdentity) -> int:
             if not tmux.still_is(identity):
                 return 0
             try:
-                save(tmux, identity, quiet=True)
+                save(tmux, identity, kind="auto", quiet=True)
             except StateError as error:
                 print(f"tmux-session-state daemon: {error}", file=sys.stderr)
                 if not tmux.still_is(identity):
